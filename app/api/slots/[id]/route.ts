@@ -1,0 +1,78 @@
+import { appendAudit } from "@/src/lib/audit";
+import { jsonError, jsonOk, readJsonBody } from "@/src/lib/http";
+import { getRuntime } from "@/src/lib/runtime";
+import { toPublicSlot, type SlotPatch } from "@/src/lib/repository";
+import { isSafeSlotId, parseSlotPatch } from "@/src/lib/validation";
+
+export const dynamic = "force-dynamic";
+
+type RouteContext = { params: Promise<{ id: string }> };
+
+export async function GET(_request: Request, context: RouteContext): Promise<Response> {
+  const { id } = await context.params;
+  if (!isSafeSlotId(id)) return jsonError(400, "invalid_slot_id", "슬롯 ID 형식이 올바르지 않습니다.");
+
+  const runtime = await getRuntime();
+  const record = await runtime.repository.get(id);
+  if (!record) return jsonError(404, "slot_not_found", "슬롯을 찾을 수 없습니다.");
+  return jsonOk({ slot: toPublicSlot(record) });
+}
+
+export async function PATCH(request: Request, context: RouteContext): Promise<Response> {
+  const { id } = await context.params;
+  if (!isSafeSlotId(id)) return jsonError(400, "invalid_slot_id", "슬롯 ID 형식이 올바르지 않습니다.");
+
+  const body = await readJsonBody(request);
+  if (!body.ok) return body.response;
+
+  const parsed = parseSlotPatch(body.value);
+  if (!parsed.ok) {
+    return jsonError(422, "validation_failed", parsed.error, { field: parsed.field });
+  }
+
+  const runtime = await getRuntime();
+  const current = await runtime.repository.get(id);
+  if (!current) return jsonError(404, "slot_not_found", "슬롯을 찾을 수 없습니다.");
+
+  const patch: SlotPatch = {};
+  if (parsed.value.enabled !== undefined) patch.enabled = parsed.value.enabled;
+  if (parsed.value.label !== undefined) patch.label = parsed.value.label;
+  if (parsed.value.monthlyQuota !== undefined) patch.monthlyQuota = parsed.value.monthlyQuota;
+  if (parsed.value.weight !== undefined) patch.weight = parsed.value.weight;
+  if (parsed.value.caps) patch.caps = { ...current.caps, ...parsed.value.caps };
+
+  const updated = await runtime.repository.update(id, patch);
+  if (!updated) return jsonError(404, "slot_not_found", "슬롯을 찾을 수 없습니다.");
+
+  if (parsed.value.enabled !== undefined && parsed.value.enabled !== current.enabled) {
+    appendAudit({
+      event: parsed.value.enabled ? "slot.resume" : "slot.kill",
+      slotId: id,
+      providerId: updated.providerId,
+      note: parsed.value.enabled ? "킬 스위치 해제" : "킬 스위치 발동",
+    });
+  }
+
+  return jsonOk({ slot: toPublicSlot(updated) });
+}
+
+export async function DELETE(_request: Request, context: RouteContext): Promise<Response> {
+  const { id } = await context.params;
+  if (!isSafeSlotId(id)) return jsonError(400, "invalid_slot_id", "슬롯 ID 형식이 올바르지 않습니다.");
+
+  const runtime = await getRuntime();
+  const current = await runtime.repository.get(id);
+  if (!current) return jsonError(404, "slot_not_found", "슬롯을 찾을 수 없습니다.");
+
+  const removed = await runtime.repository.remove(id);
+  if (!removed) return jsonError(404, "slot_not_found", "슬롯을 찾을 수 없습니다.");
+
+  appendAudit({
+    event: "slot.deleted",
+    slotId: id,
+    providerId: current.providerId,
+    note: "슬롯 삭제(암호문 함께 폐기)",
+  });
+
+  return jsonOk({ removed: true, slotId: id });
+}

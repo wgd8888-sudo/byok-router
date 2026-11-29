@@ -1,0 +1,35 @@
+import { appendAudit } from "@/src/lib/audit";
+import { jsonError, jsonOk } from "@/src/lib/http";
+import { getRuntime } from "@/src/lib/runtime";
+import { toPublicSlot } from "@/src/lib/repository";
+import { resetCooldown } from "@/src/lib/router-engine";
+import { isSafeSlotId } from "@/src/lib/validation";
+
+export const dynamic = "force-dynamic";
+
+type RouteContext = { params: Promise<{ id: string }> };
+
+/** 쿨다운 강제 해제. 자동 복구 전에 운영자가 직접 되돌릴 때 쓴다. */
+export async function DELETE(_request: Request, context: RouteContext): Promise<Response> {
+  const { id } = await context.params;
+  if (!isSafeSlotId(id)) return jsonError(400, "invalid_slot_id", "슬롯 ID 형식이 올바르지 않습니다.");
+
+  const runtime = await getRuntime();
+  const current = await runtime.repository.get(id);
+  if (!current) return jsonError(404, "slot_not_found", "슬롯을 찾을 수 없습니다.");
+
+  const next = resetCooldown(current);
+  const updated = await runtime.repository.update(id, {
+    cooldownUntil: next.cooldownUntil,
+    consecutiveFailures: next.consecutiveFailures,
+  });
+
+  appendAudit({
+    event: "slot.cooldown.reset",
+    slotId: id,
+    providerId: current.providerId,
+    note: "쿨다운 수동 해제",
+  });
+
+  return jsonOk({ slot: updated ? toPublicSlot(updated) : null });
+}

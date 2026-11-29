@@ -1,7 +1,9 @@
 import { evaluateSlot } from "@/src/lib/router-engine";
 import { jsonOk } from "@/src/lib/http";
+import { authConfig } from "@/src/lib/auth";
 import { PROVIDER_LIST } from "@/src/lib/providers";
-import { firestoreReady, getRuntime } from "@/src/lib/runtime";
+import { firestoreConfigured, firestoreCredentialMode, firestoreLastError } from "@/src/lib/repository";
+import { getRuntime } from "@/src/lib/runtime";
 import { MAX_BODY_BYTES, MAX_SLOTS } from "@/src/lib/validation";
 
 export const dynamic = "force-dynamic";
@@ -11,6 +13,8 @@ export async function GET(): Promise<Response> {
   const slots = await runtime.repository.list();
   const now = Date.now();
   const evaluations = slots.map((slot) => evaluateSlot(slot, now));
+  const auth = authConfig();
+  const firestoreMode = firestoreCredentialMode();
 
   return jsonOk({
     ok: true,
@@ -28,11 +32,31 @@ export async function GET(): Promise<Response> {
     },
     storage: {
       kind: runtime.repository.kind,
-      firestoreConfigured: firestoreReady(),
+      firestoreConfigured: firestoreConfigured(),
+      credentialMode: runtime.repository.kind === "firestore" ? firestoreMode : null,
+      lastError: firestoreLastError(),
       note:
         runtime.repository.kind === "firestore"
-          ? "Firestore REST 저장소 사용 중"
-          : "인메모리 저장소(프로세스 재시작 시 초기화). Firestore 자격증명을 넣으면 자동 전환됩니다.",
+          ? `Firestore REST 저장소 사용 중 (${firestoreMode ?? "unknown"})`
+          : firestoreLastError()
+            ? `Firestore 초기화 실패로 인메모리 폴백: ${firestoreLastError()}`
+            : "인메모리 저장소(프로세스 재시작 시 초기화). Firestore 자격증명을 넣으면 자동 전환됩니다.",
+    },
+    auth: {
+      locked: auth.locked,
+      mode: auth.locked ? "admin-session" : "open-demo",
+      sessionTtlSeconds: auth.ttlSeconds,
+      secretSource: auth.sessionSecretSource,
+      protectedEndpoints: [
+        "/api/slots",
+        "/api/slots/:id",
+        "/api/slots/:id/cooldown",
+        "/api/v1/proxy",
+        "/api/v1/audit",
+      ],
+      note: auth.locked
+        ? "BYOK_ADMIN_PASSWORD 가 설정되어 관리자 세션 없이는 보호된 API 가 401 을 반환합니다."
+        : "BYOK_ADMIN_PASSWORD 미설정 — 누구나 접근 가능한 로컬 데모 모드입니다. 공개 배포 전 반드시 설정하세요.",
     },
     slots: {
       total: evaluations.length,

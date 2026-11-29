@@ -1,4 +1,5 @@
 import { appendAudit } from "@/src/lib/audit";
+import { requireAdminSession } from "@/src/lib/auth";
 import { jsonError, jsonOk, readJsonBody } from "@/src/lib/http";
 import { getRuntime } from "@/src/lib/runtime";
 import { toPublicSlot, type SlotPatch } from "@/src/lib/repository";
@@ -8,7 +9,10 @@ export const dynamic = "force-dynamic";
 
 type RouteContext = { params: Promise<{ id: string }> };
 
-export async function GET(_request: Request, context: RouteContext): Promise<Response> {
+export async function GET(request: Request, context: RouteContext): Promise<Response> {
+  const denied = requireAdminSession(request);
+  if (denied) return denied;
+
   const { id } = await context.params;
   if (!isSafeSlotId(id)) return jsonError(400, "invalid_slot_id", "슬롯 ID 형식이 올바르지 않습니다.");
 
@@ -19,6 +23,9 @@ export async function GET(_request: Request, context: RouteContext): Promise<Res
 }
 
 export async function PATCH(request: Request, context: RouteContext): Promise<Response> {
+  const denied = requireAdminSession(request);
+  if (denied) return denied;
+
   const { id } = await context.params;
   if (!isSafeSlotId(id)) return jsonError(400, "invalid_slot_id", "슬롯 ID 형식이 올바르지 않습니다.");
 
@@ -56,7 +63,10 @@ export async function PATCH(request: Request, context: RouteContext): Promise<Re
   return jsonOk({ slot: toPublicSlot(updated) });
 }
 
-export async function DELETE(_request: Request, context: RouteContext): Promise<Response> {
+export async function DELETE(request: Request, context: RouteContext): Promise<Response> {
+  const denied = requireAdminSession(request);
+  if (denied) return denied;
+
   const { id } = await context.params;
   if (!isSafeSlotId(id)) return jsonError(400, "invalid_slot_id", "슬롯 ID 형식이 올바르지 않습니다.");
 

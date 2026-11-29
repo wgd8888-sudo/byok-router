@@ -1,0 +1,18 @@
+rules_version = '2';
+
+// BYOK Router — Firestore 보안 규칙.
+//
+// 이 앱은 브라우저에서 Firestore 에 직접 접근하지 않는다. 슬롯 문서(암호문 봉투)는
+// 오직 서버(서비스 계정 자격증명)만 읽고 쓴다. 서비스 계정은 규칙을 우회하므로
+// 클라이언트 경로는 전부 닫아 두는 것이 가장 안전하다.
+//
+//  - 서비스 계정 모드(FIREBASE_SERVICE_ACCOUNT_JSON): 아래 그대로 배포하면 된다.
+//  - Web API 키만 쓰는 모드(FIREBASE_API_KEY): 인증이 없으므로 이 규칙으로는 403 이 난다.
+//    테스트용으로만 `allow read, write: if true;` 를 쓰고, 운영 전에 서비스 계정으로 바꾼다.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

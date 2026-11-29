@@ -1,3 +1,4 @@
+import { requireAdminSession } from "@/src/lib/auth";
 import { jsonError, jsonOk, readJsonBody } from "@/src/lib/http";
 import { proxyWithRuntime } from "@/src/lib/runtime";
 import { parseProxyRequest } from "@/src/lib/validation";
@@ -11,6 +12,9 @@ export const dynamic = "force-dynamic";
  * 응답에는 라우팅 트레이스가 포함되며, 키 원문·암호문·지문은 절대 포함되지 않는다.
  */
 export async function POST(request: Request): Promise<Response> {
+  const denied = requireAdminSession(request);
+  if (denied) return denied;
+
   const body = await readJsonBody(request);
   if (!body.ok) return body.response;
 

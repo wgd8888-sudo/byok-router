@@ -7,6 +7,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { sealSecret, type MasterKey } from "./crypto";
+import { firestoreAuthMode, type FirestoreAuthMode } from "./firebase-auth";
 import { evaluateSlot } from "./router-engine";
 import type { ProviderId, PublicSlot, RateCaps, SlotRecord, SlotTier } from "./types";
 
@@ -207,12 +208,23 @@ function maskFor(apiKey: string): string {
 }
 
 export function firestoreConfigured(env: NodeJS.ProcessEnv = process.env): boolean {
-  if (env.FIRESTORE_EMULATOR_HOST && env.FIREBASE_PROJECT_ID) return true;
-  return Boolean(env.FIREBASE_PROJECT_ID && env.FIREBASE_ACCESS_TOKEN);
+  if (!env.FIREBASE_PROJECT_ID?.trim()) return false;
+  return firestoreAuthMode(env) !== null;
+}
+
+export function firestoreCredentialMode(env: NodeJS.ProcessEnv = process.env): FirestoreAuthMode | null {
+  return firestoreAuthMode(env);
 }
 
 interface GlobalWithRepo {
   ___byokRepo?: SlotRepository;
+  ___byokFirestoreError?: string | null;
+}
+
+/** Firestore 초기화에 실패해 인메모리로 폴백한 경우 그 사유(없으면 null). */
+export function firestoreLastError(): string | null {
+  const holder = globalThis as unknown as GlobalWithRepo;
+  return holder.___byokFirestoreError ?? null;
 }
 
 export async function getRepository(kek: MasterKey): Promise<SlotRepository> {
@@ -221,8 +233,15 @@ export async function getRepository(kek: MasterKey): Promise<SlotRepository> {
 
   let repository: SlotRepository;
   if (firestoreConfigured()) {
-    const { FirestoreSlotRepository } = await import("./firestore-repo");
-    repository = new FirestoreSlotRepository(kek);
+    try {
+      const { FirestoreSlotRepository } = await import("./firestore-repo");
+      repository = new FirestoreSlotRepository(kek);
+      holder.___byokFirestoreError = null;
+    } catch (error) {
+      // 자격증명 오류로 서비스 전체가 죽지 않게 인메모리로 폴백하되, 상태 화면에 사유를 남긴다.
+      holder.___byokFirestoreError = error instanceof Error ? error.message : "Firestore 초기화 실패";
+      repository = new InMemorySlotRepository(kek, { seed: process.env.BYOK_DEMO_SEED !== "0" });
+    }
   } else {
     repository = new InMemorySlotRepository(kek, { seed: process.env.BYOK_DEMO_SEED !== "0" });
   }
@@ -233,4 +252,5 @@ export async function getRepository(kek: MasterKey): Promise<SlotRepository> {
 export function resetRepositoryForTests(): void {
   const holder = globalThis as unknown as GlobalWithRepo;
   delete holder.___byokRepo;
+  delete holder.___byokFirestoreError;
 }

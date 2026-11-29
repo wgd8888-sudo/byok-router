@@ -42,6 +42,7 @@ function jsonRequest(url: string, method: string, body: unknown): Request {
 }
 
 const ctx = (id: string) => ({ params: Promise.resolve({ id }) });
+const slotsRequest = () => new Request("http://localhost/api/slots");
 
 beforeEach(() => {
   resetRepositoryForTests();
@@ -63,7 +64,7 @@ describe("GET /api/health", () => {
 
 describe("/api/slots", () => {
   it("lists slots with masked keys only", async () => {
-    const response = await slotsGet();
+    const response = await slotsGet(slotsRequest());
     const data = (await response.json()) as SlotsResponse;
     expect(data.slots).toHaveLength(4);
     for (const slot of data.slots) {
@@ -115,7 +116,7 @@ describe("/api/slots", () => {
 
 describe("slot controls", () => {
   it("toggles the kill switch and reflects it in health", async () => {
-    const list = (await (await slotsGet()).json()) as SlotsResponse;
+    const list = (await (await slotsGet(slotsRequest())).json()) as SlotsResponse;
     const target = list.slots[0];
 
     const paused = await slotPatch(
@@ -154,7 +155,7 @@ describe("slot controls", () => {
   });
 
   it("deletes a slot and its ciphertext", async () => {
-    const list = (await (await slotsGet()).json()) as SlotsResponse;
+    const list = (await (await slotsGet(slotsRequest())).json()) as SlotsResponse;
     const target = list.slots[list.slots.length - 1];
 
     const response = await slotDelete(
@@ -163,7 +164,7 @@ describe("slot controls", () => {
     );
     expect(response.status).toBe(200);
 
-    const after = (await (await slotsGet()).json()) as SlotsResponse;
+    const after = (await (await slotsGet(slotsRequest())).json()) as SlotsResponse;
     expect(after.slots).toHaveLength(list.slots.length - 1);
 
     const runtime = await getRuntime();

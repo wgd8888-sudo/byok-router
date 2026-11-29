@@ -1,4 +1,5 @@
 import { appendAudit } from "@/src/lib/audit";
+import { requireAdminSession } from "@/src/lib/auth";
 import { fingerprintSecret, maskSecret } from "@/src/lib/crypto";
 import { jsonError, jsonOk, readJsonBody } from "@/src/lib/http";
 import { getRuntime } from "@/src/lib/runtime";
@@ -7,7 +8,10 @@ import { MAX_SLOTS, parseCreateSlot } from "@/src/lib/validation";
 
 export const dynamic = "force-dynamic";
 
-export async function GET(): Promise<Response> {
+export async function GET(request: Request): Promise<Response> {
+  const denied = requireAdminSession(request);
+  if (denied) return denied;
+
   const runtime = await getRuntime();
   const records = await runtime.repository.list();
   const now = Date.now();
@@ -21,6 +25,9 @@ export async function GET(): Promise<Response> {
 }
 
 export async function POST(request: Request): Promise<Response> {
+  const denied = requireAdminSession(request);
+  if (denied) return denied;
+
   const body = await readJsonBody(request);
   if (!body.ok) return body.response;
 

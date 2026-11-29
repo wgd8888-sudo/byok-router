@@ -11,8 +11,11 @@ import {
   Gauge,
   KeyRound,
   Layers,
+  LoaderCircle,
   Lock,
+  LogOut,
   RefreshCw,
+  ShieldAlert,
   ShieldCheck,
   Zap,
 } from "lucide-react";
@@ -20,6 +23,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 import { AddSlotForm } from "@/components/add-slot-form";
+import { LoginGate } from "@/components/login-gate";
 import { formatNumber, formatPercent, providerName } from "@/components/provider-ui";
 import { Simulator } from "@/components/simulator";
 import { SlotCard } from "@/components/slot-card";
@@ -53,6 +57,16 @@ interface AuditPayload {
   chain: { valid: boolean; checked: number };
 }
 
+interface SessionPayload {
+  authenticated: boolean;
+  locked: boolean;
+  demoMode: boolean;
+  ttlSeconds: number;
+  secretSource: string;
+  recommendSessionSecret: boolean;
+  expiresAt: string | null;
+}
+
 const AUDIT_LABEL: Record<string, string> = {
   "slot.created": "슬롯 등록",
   "slot.kill": "킬 스위치 ON",
@@ -76,6 +90,7 @@ export function Dashboard() {
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
+  const [session, setSession] = useState<SessionPayload | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -84,6 +99,11 @@ export function Dashboard() {
         fetch("/api/health", { cache: "no-store" }),
         fetch("/api/v1/audit?limit=12", { cache: "no-store" }),
       ]);
+      if (slotsResponse.status === 401) {
+        setSession((current) => (current ? { ...current, authenticated: false } : current));
+        setLoading(false);
+        return;
+      }
       if (!slotsResponse.ok || !healthResponse.ok) throw new Error("상태를 불러오지 못했습니다.");
       const slotsData = (await slotsResponse.json()) as SlotsPayload;
       const healthData = (await healthResponse.json()) as HealthPayload;
@@ -99,9 +119,40 @@ export function Dashboard() {
     }
   }, []);
 
-  useEffect(() => {
-    void load();
+  const bootstrap = useCallback(async () => {
+    try {
+      const response = await fetch("/api/auth/session", { cache: "no-store" });
+      if (!response.ok) throw new Error("세션 상태를 확인하지 못했습니다.");
+      const data = (await response.json()) as SessionPayload;
+      setSession(data);
+      if (data.locked && !data.authenticated) {
+        setLoading(false);
+        return;
+      }
+      await load();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "알 수 없는 오류");
+      setLoading(false);
+    }
   }, [load]);
+
+  const handleAuthenticated = useCallback(async () => {
+    const response = await fetch("/api/auth/session", { cache: "no-store" });
+    if (response.ok) setSession((await response.json()) as SessionPayload);
+    setLoading(true);
+    await load();
+  }, [load]);
+
+  async function signOut() {
+    await fetch("/api/auth/logout", { method: "POST" }).catch(() => null);
+    setSlots([]);
+    setAudit(null);
+    setSession((current) => (current ? { ...current, authenticated: false, expiresAt: null } : current));
+  }
+
+  useEffect(() => {
+    void bootstrap();
+  }, [bootstrap]);
 
   useEffect(() => {
     const tick = setInterval(() => setNow(Date.now()), 1000);
@@ -136,6 +187,10 @@ export function Dashboard() {
       headers: body ? { "content-type": "application/json" } : undefined,
       body: body ? JSON.stringify(body) : undefined,
     });
+    if (response.status === 401) {
+      setSession((current) => (current ? { ...current, authenticated: false } : current));
+      throw new Error("세션이 만료되었습니다. 다시 로그인해 주세요.");
+    }
     if (!response.ok) {
       const data = (await response.json().catch(() => null)) as { error?: { message?: string } } | null;
       throw new Error(data?.error?.message ?? "요청이 실패했습니다.");
@@ -166,8 +221,43 @@ export function Dashboard() {
 
   const mode = health?.mode ?? "demo";
 
+  if (!session) {
+    return (
+      <div className="mx-auto max-w-6xl px-5 pb-10 pt-8">
+        <div className="flex items-center justify-center gap-2 rounded-3xl border border-line bg-panel px-6 py-16 text-sm text-muted">
+          <LoaderCircle className="h-4 w-4 animate-spin" />
+          {error ?? "세션 상태를 확인하는 중…"}
+        </div>
+      </div>
+    );
+  }
+
+  if (session.locked && !session.authenticated) {
+    return (
+      <LoginGate
+        onSuccess={() => void handleAuthenticated()}
+        secretSource={session.secretSource}
+        ttlSeconds={session.ttlSeconds}
+      />
+    );
+  }
+
   return (
     <div className="mx-auto max-w-6xl px-5 pb-10 pt-8">
+      {!session.locked ? (
+        <div className="mb-5 flex items-start gap-2.5 rounded-2xl border border-warn/30 bg-warn-soft px-4 py-3 text-xs text-warn">
+          <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
+          <div>
+            <p className="font-semibold">인증 미설정(로컬 데모 모드)</p>
+            <p className="mt-0.5 leading-relaxed">
+              <span className="mono">BYOK_ADMIN_PASSWORD</span> 가 없어 누구나 이 화면과 보호 API 에 접근할 수
+              있습니다. 공개 배포 전 반드시 설정하세요. 설정하면 관리자 세션 없이는 슬롯·프록시·감사 API 가 401 을
+              반환합니다.
+            </p>
+          </div>
+        </div>
+      ) : null}
+
       {error ? (
         <div className="mb-5 flex items-center gap-2 rounded-xl border border-bad/30 bg-bad-soft px-4 py-3 text-xs text-bad">
           <CircleAlert className="h-4 w-4" />
@@ -315,14 +405,25 @@ export function Dashboard() {
               잔여 비율이 높은 개인 슬롯부터 소진하고, 풀 슬롯은 가중치로 분배합니다.
             </p>
           </div>
-          <button
-            className="inline-flex items-center gap-2 rounded-xl border border-line bg-panel px-3 py-2 text-xs font-medium text-muted transition hover:text-ink disabled:opacity-60"
-            disabled={loading}
-            onClick={() => void load()}
-            type="button"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} /> 새로고침
-          </button>
+          <div className="flex items-center gap-2">
+            {session.locked ? (
+              <button
+                className="inline-flex items-center gap-2 rounded-xl border border-line bg-panel px-3 py-2 text-xs font-medium text-muted transition hover:text-ink"
+                onClick={() => void signOut()}
+                type="button"
+              >
+                <LogOut className="h-3.5 w-3.5" /> 로그아웃
+              </button>
+            ) : null}
+            <button
+              className="inline-flex items-center gap-2 rounded-xl border border-line bg-panel px-3 py-2 text-xs font-medium text-muted transition hover:text-ink disabled:opacity-60"
+              disabled={loading}
+              onClick={() => void load()}
+              type="button"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} /> 새로고침
+            </button>
+          </div>
         </div>
 
         {slots.length === 0 && !loading ? (
@@ -360,11 +461,18 @@ export function Dashboard() {
             <dl className="space-y-2 text-xs">
               <Row label="모드" value={mode === "demo" ? "데모 (모의 업스트림)" : "라이브"} />
               <Row label="저장소" value={health?.storage.kind === "firestore" ? "Firestore" : "인메모리"} />
+              <Row label="인증" value={session.locked ? "관리자 세션" : "미설정(데모)"} />
               <Row label="KEK" value={`${health?.kek.source ?? "dev"} · ${health?.kek.idPrefix ?? "—"}`} mono />
               <Row label="SSRF" value={health?.guards.ssrfAllowlist ? "공식 호스트만" : "—"} />
               <Row label="쿨다운" value={health?.guards.cooldown ?? "—"} />
               <Row label="본문 상한" value={`${formatNumber(health?.guards.maxBodyBytes ?? 0)} bytes`} mono />
             </dl>
+            {session.recommendSessionSecret ? (
+              <p className="mt-3 rounded-lg border border-line bg-panel-2 p-2.5 text-[11px] leading-relaxed text-muted">
+                세션 서명 키가 관리자 비밀번호에서 유도되고 있습니다. <span className="mono">BYOK_SESSION_SECRET</span>{" "}
+                을 따로 두면 비밀번호를 바꿔도 세션 키를 분리할 수 있습니다.
+              </p>
+            ) : null}
             {mode === "demo" ? (
               <p className="mt-3 rounded-lg border border-line bg-panel-2 p-2.5 text-[11px] leading-relaxed text-muted">
                 외부 호출 없이 동작합니다. 실제 provider 로 보내려면 <span className="mono">BYOK_LIVE_PROXY=1</span> 과{" "}

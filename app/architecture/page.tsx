@@ -315,8 +315,49 @@ for attempt of plan.candidates.slice(0, 4):
                 <Sparkles className="h-4 w-4 text-accent" /> Firestore (준비됨)
               </div>
               <p className="text-xs leading-relaxed text-muted">
-                Firebase Spark 무료 한도 내에서 쓸 수 있도록 REST 어댑터를 구현했습니다(인증 토큰 주입 방식). 실배포
-                단계에서 서비스 계정 토큰 갱신 래퍼를 붙이면 됩니다.
+                Firebase Spark 무료 한도 내에서 쓰도록 REST 어댑터를 구현했습니다. 서비스 계정 JSON 만 넣으면
+                RS256 JWT → OAuth2 액세스 토큰을 서버가 직접 발급·캐시·갱신하므로(외부 SDK 없음) 규칙을{" "}
+                <span className="mono">request.auth != null</span> 로 잠글 수 있습니다. Web API 키만 쓰는 모드도
+                지원하지만 규칙이 공개일 때만 동작합니다.
+              </p>
+            </Panel>
+          </div>
+        </Section>
+
+        <Section
+          eyebrow="auth"
+          title="관리자 세션 인증"
+          description="BYOK_ADMIN_PASSWORD 하나로 대시보드와 보호 API 를 잠급니다. 세션은 서버 저장소가 없는 서명 토큰입니다."
+        >
+          <div className="grid gap-3 md:grid-cols-3">
+            <Panel>
+              <p className="mb-2 flex items-center gap-2 text-sm font-semibold">
+                <Lock className="h-4 w-4 text-accent" /> 잠금 조건
+              </p>
+              <p className="text-xs leading-relaxed text-muted">
+                <span className="mono">BYOK_ADMIN_PASSWORD</span> 가 비어 있지 않으면 활성화됩니다. 비워 두면 로컬
+                데모 모드로 열리고, 대시보드 상단에 &ldquo;인증 미설정&rdquo; 경고가 상시 표시됩니다.
+              </p>
+            </Panel>
+            <Panel>
+              <p className="mb-2 flex items-center gap-2 text-sm font-semibold">
+                <KeyRound className="h-4 w-4 text-accent" /> 세션 토큰
+              </p>
+              <p className="text-xs leading-relaxed text-muted">
+                HMAC-SHA256 서명 · 12시간 만료 · <span className="mono">HttpOnly</span> ·{" "}
+                <span className="mono">SameSite=Lax</span> · <span className="mono">Secure</span>. 서명 키는{" "}
+                <span className="mono">BYOK_SESSION_SECRET</span> → <span className="mono">BYOK_MASTER_KEY</span> →
+                비밀번호 유도 순. 비밀번호·서명 비교는 모두 <span className="mono">timingSafeEqual</span>.
+              </p>
+            </Panel>
+            <Panel>
+              <p className="mb-2 flex items-center gap-2 text-sm font-semibold">
+                <ShieldCheck className="h-4 w-4 text-accent" /> 가드 범위
+              </p>
+              <p className="text-xs leading-relaxed text-muted">
+                미인증이면 <span className="mono">/api/slots</span> 계열·<span className="mono">/api/v1/proxy</span>·{""}
+                <span className="mono">/api/v1/audit</span> 이 401. <span className="mono">/api/health</span> 와{" "}
+                <span className="mono">/api/auth/*</span>, 정적 페이지는 공개. 로그인 실패는 5분에 8회로 제한합니다.
               </p>
             </Panel>
           </div>
@@ -334,7 +375,10 @@ for attempt of plan.candidates.slice(0, 4):
                 </thead>
                 <tbody className="divide-y divide-line/70">
                   {[
-                    ["GET /api/health", "모드·KEK·저장소·가드 상태"],
+                    ["GET /api/health", "모드·KEK·저장소·인증·가드 상태"],
+                    ["POST /api/auth/login", "비밀번호 확인 → HttpOnly 세션 쿠키"],
+                    ["POST /api/auth/logout", "세션 쿠키 만료"],
+                    ["GET /api/auth/session", "인증 상태·잠금 여부"],
                     ["GET /api/slots", "슬롯 목록(마스킹)"],
                     ["POST /api/slots", "슬롯 등록(키 봉인)"],
                     ["PATCH /api/slots/:id", "라벨·한도·킬 스위치"],
@@ -385,7 +429,9 @@ for attempt of plan.candidates.slice(0, 4):
                 <li>· 429/5xx/키오류 쿨다운과 자동 폴백, 수동 해제</li>
                 <li>· 분당·일일 캡, 요청당 시도 상한</li>
                 <li>· 공식 호스트/경로 화이트리스트, 사설 IP·리다이렉트 차단</li>
-                <li>· 킬 스위치, 감사 해시 체인, Vitest 84개 검증</li>
+                <li>· 관리자 세션 잠금(HMAC 서명 쿠키)과 로그인 시도 제한</li>
+                <li>· Firestore REST 영속화(서비스 계정 토큰 자동 갱신)</li>
+                <li>· 킬 스위치, 감사 해시 체인, Vitest 132개 검증</li>
               </ul>
             </Panel>
             <Panel>
@@ -394,7 +440,8 @@ for attempt of plan.candidates.slice(0, 4):
               </p>
               <ul className="space-y-1.5 text-xs leading-relaxed text-muted">
                 <li>· PQC TLS: 구현하지 않았습니다(런타임·표준 지원 확인 후)</li>
-                <li>· Firestore 실배포 자동 갱신: 인증 토큰 주입까지 준비</li>
+                <li>· 세션 강제 폐기·기기별 토큰(현재는 만료까지 유효한 무상태 토큰)</li>
+                <li>· Firestore 실프로젝트 CRUD 검증(배포 단계에서 확인)</li>
                 <li>· 스트리밍(SSE) 패스스루·토큰 단위 과금 동기화</li>
                 <li>· 다중 인스턴스 원자적 카운터(Firestore 트랜잭션)</li>
                 <li>· 팀/조직 단위 권한, 키 로테이션 UI</li>

@@ -1,4 +1,5 @@
 import { appendAudit } from "@/src/lib/audit";
+import { requireAdminSession } from "@/src/lib/auth";
 import { jsonError, jsonOk } from "@/src/lib/http";
 import { getRuntime } from "@/src/lib/runtime";
 import { toPublicSlot } from "@/src/lib/repository";
@@ -10,7 +11,10 @@ export const dynamic = "force-dynamic";
 type RouteContext = { params: Promise<{ id: string }> };
 
 /** 쿨다운 강제 해제. 자동 복구 전에 운영자가 직접 되돌릴 때 쓴다. */
-export async function DELETE(_request: Request, context: RouteContext): Promise<Response> {
+export async function DELETE(request: Request, context: RouteContext): Promise<Response> {
+  const denied = requireAdminSession(request);
+  if (denied) return denied;
+
   const { id } = await context.params;
   if (!isSafeSlotId(id)) return jsonError(400, "invalid_slot_id", "슬롯 ID 형식이 올바르지 않습니다.");
 

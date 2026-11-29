@@ -1,20 +1,28 @@
 /**
  * Firestore(REST) 저장소 어댑터 — 무료 Spark 플랜 호환.
  *
- * 인메모리 구현과 같은 `SlotRepository` 인터페이스를 만족한다. 이 파일은
- * Firestore SDK 없이 REST 로만 동작하므로 번들 크기·과금 부담이 없다.
+ * 인메모리 구현과 같은 `SlotRepository` 인터페이스를 만족한다. Firebase SDK 없이
+ * REST 로만 동작하므로 번들 크기·과금 부담이 없다.
  *
- * 필요한 환경변수
- *  - FIREBASE_PROJECT_ID
- *  - FIREBASE_ACCESS_TOKEN  (Firebase Auth ID 토큰 또는 서비스 계정 액세스 토큰)
- *  - FIRESTORE_EMULATOR_HOST (선택, 로컬 에뮬레이터)
+ * 자격증명(우선순위)
+ *  1. 서비스 계정  `FIREBASE_SERVICE_ACCOUNT_JSON` (또는 `..._BASE64`, `FIREBASE_CLIENT_EMAIL`+`FIREBASE_PRIVATE_KEY`)
+ *     → RS256 JWT → OAuth2 액세스 토큰 자동 발급·캐시·갱신. 규칙을 `request.auth != null` 로 잠글 수 있다.
+ *  2. 고정 토큰    `FIREBASE_ACCESS_TOKEN`
+ *  3. Web API 키   `FIREBASE_API_KEY` — 인증 없이 `?key=` 만 붙는다. 규칙이 공개(test mode)일 때만 동작하며,
+ *     운영에서는 서비스 계정을 쓴다(403 이면 그 사실을 메시지로 알린다).
+ *  4. 에뮬레이터   `FIRESTORE_EMULATOR_HOST` (프로젝트 ID 필요)
  *
- * 주의: 액세스 토큰은 수명이 짧다. 운영 배포(Vercel)에서는 서비스 계정 키를
- * 서버 전용 환경변수로 넣고 토큰을 갱신하는 얇은 래퍼가 필요하다. 1단계에서는
- * "연동 준비 완료, 자격증명 미설정 시 인메모리로 자동 폴백" 상태로 둔다.
+ * 필요한 공통 변수: `FIREBASE_PROJECT_ID`.
  */
-import { randomUUID } from "node:crypto";
-import { sealSecret, type MasterKey } from "./crypto";
+import { randomBytes } from "node:crypto";
+import { redactSecrets, sealSecret, type MasterKey } from "./crypto";
+import {
+  firestoreAuthMode,
+  getAccessToken,
+  serviceAccountFromEnv,
+  type FirestoreAuthMode,
+  type ServiceAccount,
+} from "./firebase-auth";
 import type { NewSlotInput, SlotPatch, SlotRepository } from "./repository";
 import type { SlotRecord } from "./types";
 
@@ -33,6 +41,16 @@ interface FsDocument {
 }
 
 const COLLECTION = "slots";
+
+export class FirestoreError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "FirestoreError";
+    this.status = status;
+  }
+}
 
 export function encodeValue(value: unknown): FsValue {
   if (value === null || value === undefined) return { nullValue: null };
@@ -81,45 +99,104 @@ export function decodeDocument(document: FsDocument): Record<string, unknown> {
   return out;
 }
 
+export interface FirestoreRepoDeps {
+  fetchImpl?: typeof fetch;
+  now?: () => number;
+}
+
 export class FirestoreSlotRepository implements SlotRepository {
   readonly kind = "firestore" as const;
+  readonly authMode: FirestoreAuthMode;
   private readonly projectId: string;
-  private readonly token: string | null;
+  private readonly apiKey: string | null;
+  private readonly staticToken: string | null;
+  private readonly serviceAccount: ServiceAccount | null;
   private readonly emulator: string | null;
+  private readonly fetchImpl: typeof fetch;
+  private readonly now: () => number;
 
   constructor(
     private readonly kek: MasterKey,
     env: NodeJS.ProcessEnv = process.env,
+    deps: FirestoreRepoDeps = {},
   ) {
-    this.projectId = env.FIREBASE_PROJECT_ID ?? "";
-    this.token = env.FIREBASE_ACCESS_TOKEN ?? null;
-    this.emulator = env.FIRESTORE_EMULATOR_HOST ?? null;
-    if (!this.projectId) throw new Error("FIREBASE_PROJECT_ID 가 없습니다.");
+    this.projectId = env.FIREBASE_PROJECT_ID?.trim() ?? "";
+    if (!this.projectId) throw new FirestoreError(500, "FIREBASE_PROJECT_ID 가 없습니다.");
+
+    const mode = firestoreAuthMode(env);
+    if (!mode) throw new FirestoreError(500, "Firestore 자격증명이 없습니다.");
+
+    this.authMode = mode;
+    this.emulator = mode === "emulator" ? (env.FIRESTORE_EMULATOR_HOST?.trim() ?? null) : null;
+    this.apiKey = env.FIREBASE_API_KEY?.trim() || null;
+    this.staticToken = env.FIREBASE_ACCESS_TOKEN?.trim() || null;
+    this.serviceAccount = mode === "service_account" ? serviceAccountFromEnv(env) : null;
+    if (mode === "service_account" && !this.serviceAccount) {
+      throw new FirestoreError(500, "Firebase 서비스 계정 설정을 해석하지 못했습니다.");
+    }
+    this.fetchImpl = deps.fetchImpl ?? fetch;
+    this.now = deps.now ?? Date.now;
   }
 
-  private endpoint(path = ""): string {
+  private endpoint(path = "", query: Record<string, string> = {}): string {
     const suffix = `/v1/projects/${this.projectId}/databases/(default)/documents/${COLLECTION}${path}`;
-    return this.emulator ? `http://${this.emulator}${suffix}` : `https://firestore.googleapis.com${suffix}`;
+    const base = this.emulator
+      ? `http://${this.emulator}${suffix}`
+      : `https://firestore.googleapis.com${suffix}`;
+    const url = new URL(base);
+    // API 키만 있는 모드에서는 인증 헤더 대신 `?key=` 를 쓴다.
+    if (this.authMode === "api_key" && this.apiKey) url.searchParams.set("key", this.apiKey);
+    for (const [key, value] of Object.entries(query)) url.searchParams.set(key, value);
+    return url.toString();
   }
 
-  private headers(): Record<string, string> {
-    const headers: Record<string, string> = { "content-type": "application/json" };
-    if (!this.emulator && this.token) headers.authorization = `Bearer ${this.token}`;
-    return headers;
+  private async authHeaders(): Promise<Record<string, string>> {
+    if (this.authMode === "emulator") return {};
+    if (this.serviceAccount) {
+      const { accessToken } = await getAccessToken(this.serviceAccount, {
+        fetchImpl: this.fetchImpl,
+        now: this.now(),
+      });
+      return { authorization: `Bearer ${accessToken}` };
+    }
+    if (this.staticToken) return { authorization: `Bearer ${this.staticToken}` };
+    return {};
+  }
+
+  private async call(url: string, init: RequestInit = {}): Promise<Response> {
+    const auth = await this.authHeaders();
+    return this.fetchImpl(url, {
+      ...init,
+      headers: {
+        "content-type": "application/json",
+        ...auth,
+        ...((init.headers as Record<string, string> | undefined) ?? {}),
+      },
+      cache: "no-store",
+    });
+  }
+
+  private errorFor(status: number, body: string): FirestoreError {
+    const hint =
+      status === 403 && this.authMode === "api_key"
+        ? " Firestore 보안 규칙이 인증을 요구합니다. FIREBASE_SERVICE_ACCOUNT_JSON(서버 전용)을 설정하세요."
+        : "";
+    const detail = redactSecrets(body).slice(0, 300);
+    return new FirestoreError(status, `Firestore ${status}: ${detail}${hint}`);
   }
 
   private async request(url: string, init: RequestInit = {}): Promise<unknown> {
-    const response = await fetch(url, { ...init, headers: { ...this.headers(), ...(init.headers ?? {}) }, cache: "no-store" });
+    const response = await this.call(url, init);
     if (!response.ok) {
-      const text = await response.text();
-      throw new Error(`Firestore ${response.status}: ${text.slice(0, 300)}`);
+      const text = await response.text().catch(() => "");
+      throw this.errorFor(response.status, text);
     }
     if (response.status === 204) return null;
     return response.json();
   }
 
   async list(): Promise<SlotRecord[]> {
-    const data = (await this.request(`${this.endpoint()}?pageSize=200`)) as {
+    const data = (await this.request(this.endpoint("", { pageSize: "200" }))) as {
       documents?: FsDocument[];
     };
     return (data.documents ?? [])
@@ -129,17 +206,19 @@ export class FirestoreSlotRepository implements SlotRepository {
   }
 
   async get(id: string): Promise<SlotRecord | null> {
-    try {
-      const document = (await this.request(this.endpoint(`/${encodeURIComponent(id)}`))) as FsDocument;
-      return this.toRecord(document);
-    } catch {
-      return null;
+    const response = await this.call(this.endpoint(`/${encodeURIComponent(id)}`));
+    if (response.status === 404) return null;
+    if (!response.ok) {
+      const text = await response.text().catch(() => "");
+      throw this.errorFor(response.status, text);
     }
+    const document = (await response.json()) as FsDocument;
+    return this.toRecord(document);
   }
 
   async create(input: NewSlotInput): Promise<SlotRecord> {
-    const now = Date.now();
-    const id = `slot_${randomUUID().replace(/-/g, "").slice(0, 10)}`;
+    const now = this.now();
+    const id = `slot_${randomBytes(8).toString("hex")}`;
     const envelope = sealSecret(input.apiKey, this.kek);
     const record: SlotRecord = {
       id,
@@ -165,7 +244,9 @@ export class FirestoreSlotRepository implements SlotRepository {
       createdAt: new Date(now).toISOString(),
       envelope,
     };
-    await this.request(`${this.endpoint()}?documentId=${encodeURIComponent(id)}`, {
+
+    // 문서 ID 는 서버가 정하고(추측 불가), 본문에는 봉투만 저장한다.
+    await this.request(this.endpoint("", { documentId: id }), {
       method: "POST",
       body: JSON.stringify({ fields: encodeDocument({ ...record }) }),
     });
@@ -176,7 +257,12 @@ export class FirestoreSlotRepository implements SlotRepository {
     const current = await this.get(id);
     if (!current) return null;
     const next: SlotRecord = { ...current, ...patch };
-    await this.request(this.endpoint(`/${encodeURIComponent(id)}`), {
+
+    // 넘긴 필드만 갱신한다(다른 인스턴스가 동시에 바꾼 필드를 지우지 않도록 updateMask 사용).
+    const url = new URL(this.endpoint(`/${encodeURIComponent(id)}`));
+    for (const key of Object.keys(patch)) url.searchParams.append("updateMask.fieldPaths", key);
+
+    await this.request(url.toString(), {
       method: "PATCH",
       body: JSON.stringify({ fields: encodeDocument({ ...next }) }),
     });
@@ -184,12 +270,13 @@ export class FirestoreSlotRepository implements SlotRepository {
   }
 
   async remove(id: string): Promise<boolean> {
-    try {
-      await this.request(this.endpoint(`/${encodeURIComponent(id)}`), { method: "DELETE" });
-      return true;
-    } catch {
-      return false;
+    const response = await this.call(this.endpoint(`/${encodeURIComponent(id)}`), { method: "DELETE" });
+    if (response.status === 404) return false;
+    if (!response.ok) {
+      const text = await response.text().catch(() => "");
+      throw this.errorFor(response.status, text);
     }
+    return true;
   }
 
   async findByFingerprint(fingerprint: string): Promise<SlotRecord | null> {

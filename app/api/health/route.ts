@@ -1,7 +1,7 @@
 import { evaluateSlot } from "@/src/lib/router-engine";
 import { jsonOk } from "@/src/lib/http";
 import { authConfig } from "@/src/lib/auth";
-import { PROVIDER_LIST } from "@/src/lib/providers";
+import { CATEGORY_META, CATEGORY_ORDER, PROVIDER_LIST } from "@/src/lib/providers";
 import { firestoreConfigured, firestoreCredentialMode, firestoreLastError } from "@/src/lib/repository";
 import { getRuntime } from "@/src/lib/runtime";
 import { MAX_BODY_BYTES, MAX_SLOTS } from "@/src/lib/validation";
@@ -19,8 +19,8 @@ export async function GET(): Promise<Response> {
   return jsonOk({
     ok: true,
     service: "byok-router",
-    version: "0.1.0",
-    stage: "phase-1-mvp",
+    version: "0.2.0",
+    stage: "phase-2-multitenant",
     mode: runtime.mode,
     demoReason: runtime.demoReason,
     timestamp: new Date(now).toISOString(),
@@ -53,6 +53,12 @@ export async function GET(): Promise<Response> {
         "/api/slots/:id/cooldown",
         "/api/v1/proxy",
         "/api/v1/audit",
+        "/api/share/invites",
+        "/api/share/redeem",
+        "/api/v1/share/:code",
+        "/api/market/listings (POST)",
+        "/api/market/listings/mine",
+        "/api/v1/market/:id/call",
       ],
       note: auth.locked
         ? "BYOK_ADMIN_PASSWORD 가 설정되어 관리자 세션 없이는 보호된 API 가 401 을 반환합니다."
@@ -64,6 +70,17 @@ export async function GET(): Promise<Response> {
       cooldown: evaluations.filter((entry) => entry.health === "cooldown").length,
       paused: evaluations.filter((entry) => entry.health === "paused").length,
       exhausted: evaluations.filter((entry) => entry.health === "exhausted").length,
+    },
+    categories: CATEGORY_ORDER.map((category) => ({
+      id: category,
+      label: CATEGORY_META[category].label,
+      providers: PROVIDER_LIST.filter((provider) => provider.category === category).map((provider) => provider.id),
+    })),
+    features: {
+      memberAuth: "firebase-id-token (RS256 via public x509)",
+      tenantIsolation: "ownerId-scoped slot repository",
+      sharing: "invite code + per-day cap + expiry + category scope",
+      market: "credits + free daily limit, no payment collection",
     },
     providers: PROVIDER_LIST.map((provider) => ({
       id: provider.id,

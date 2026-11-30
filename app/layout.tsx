@@ -4,12 +4,12 @@ import { SiteHeader } from "@/components/site-header";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "BYOK Router — 개인 API 키·한도 라우터",
+  title: "BYOK Router — 내 API 키를 안전하게 모아 쓰는 곳",
   description:
-    "내 API 키를 2단 봉투 암호화로 보관하고, 잔여 한도에 따라 자동 라우팅합니다. 429·5xx에는 지수 백오프 쿨다운으로 다음 슬롯에 폴백하고, 킬 스위치와 SSRF 가드로 통제합니다.",
+    "AI·지도·공공데이터·검색·커스텀 REST API 키를 한 곳에 암호화해 보관하고, 남은 한도에 따라 자동 라우팅합니다. 팀 공유와 합법적 API 마켓까지. 무료로 시작합니다.",
   metadataBase: new URL("https://github.com/wgd8888-sudo/byok-router"),
   openGraph: {
-    title: "BYOK Router — 개인 API 키·한도 라우터",
+    title: "BYOK Router — 내 API 키를 안전하게 모아 쓰는 곳",
     description: "Envelope-encrypted BYOK router with adaptive quota failover and one-click kill switch.",
     type: "website",
   },
@@ -35,8 +35,8 @@ export default function RootLayout({ children }: { children: ReactNode }) {
         <footer className="mt-24 border-t border-line">
           <div className="mx-auto flex max-w-6xl flex-col gap-3 px-5 py-10 text-xs text-muted sm:flex-row sm:items-center sm:justify-between">
             <p>
-              BYOK Router <span className="mono">v0.1.0</span> · Phase 1 MVP · 무료 인프라(Vercel Hobby + Firebase
-              Spark) 전제
+              BYOK Router <span className="mono">v0.2.0</span> · 무료 인프라(Vercel Hobby + Firebase Spark) · 타사 키
+              풀링·재판매 없음
             </p>
             <p className="mono">
               키 원문은 저장·로그·응답에 남기지 않습니다 ·{" "}

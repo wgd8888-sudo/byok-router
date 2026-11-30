@@ -1,0 +1,286 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { GET as invitesGet, POST as invitesPost } from "@/app/api/share/invites/route";
+import { DELETE as inviteDelete } from "@/app/api/share/invites/[id]/route";
+import { POST as redeemPost } from "@/app/api/share/redeem/route";
+import { POST as sharedProxyPost } from "@/app/api/v1/share/[code]/route";
+import { GET as listingsGet, POST as listingsPost } from "@/app/api/market/listings/route";
+import { GET as mineGet } from "@/app/api/market/listings/mine/route";
+import { PATCH as listingPatch } from "@/app/api/market/listings/[id]/route";
+import { POST as marketCallPost } from "@/app/api/v1/market/[id]/call/route";
+import { POST as slotsPost } from "@/app/api/slots/route";
+import { resetAudit } from "@/src/lib/audit";
+import { resetDocStoreForTests } from "@/src/lib/doc-store";
+import { resetRepositoryForTests } from "@/src/lib/repository";
+import { issueUserSession } from "@/src/lib/session-user";
+
+const ENV_KEYS = ["BYOK_ADMIN_PASSWORD", "BYOK_SESSION_SECRET", "BYOK_INSECURE_COOKIES"] as const;
+const savedEnv: Record<string, string | undefined> = {};
+
+beforeEach(() => {
+  for (const key of ENV_KEYS) savedEnv[key] = process.env[key];
+  process.env.BYOK_ADMIN_PASSWORD = "test-admin-password";
+  process.env.BYOK_SESSION_SECRET = "test-session-secret-xyz";
+  process.env.BYOK_INSECURE_COOKIES = "1";
+  resetRepositoryForTests();
+  resetAudit();
+  resetDocStoreForTests();
+});
+
+afterEach(() => {
+  for (const key of ENV_KEYS) {
+    if (savedEnv[key] === undefined) delete process.env[key];
+    else process.env[key] = savedEnv[key];
+  }
+});
+
+function cookieFor(uid: string): string {
+  const session = issueUserSession(uid, `${uid}@example.com`);
+  return `byok_user_session=${encodeURIComponent(session.token)}`;
+}
+
+function post(url: string, body: unknown, cookie?: string): Request {
+  return new Request(url, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...(cookie ? { cookie } : {}) },
+    body: JSON.stringify(body),
+  });
+}
+
+function get(url: string, cookie?: string): Request {
+  return new Request(url, { headers: cookie ? { cookie } : {} });
+}
+
+async function createInvite(owner: string, overrides: Record<string, unknown> = {}): Promise<{ code: string; id: string }> {
+  const response = await invitesPost(
+    post(
+      "http://localhost/api/share/invites",
+      { label: "팀 공유", slotIds: "all", categories: [], perDayCalls: 5, ttlDays: 7, ...overrides },
+      cookieFor(owner),
+    ),
+  );
+  expect(response.status).toBe(201);
+  const data = (await response.json()) as { code: string; invite: { id: string } };
+  return { code: data.code, id: data.invite.id };
+}
+
+describe("share invites api", () => {
+  it("로그인 없이는 만들 수 없다", async () => {
+    const response = await invitesPost(post("http://localhost/api/share/invites", { label: "x" }));
+    expect(response.status).toBe(401);
+  });
+
+  it("초대를 만들고 목록에서 확인한다", async () => {
+    const { id } = await createInvite("alice");
+    const response = await invitesGet(get("http://localhost/api/share/invites", cookieFor("alice")));
+    const data = (await response.json()) as { invites: Array<{ id: string; active: boolean }> };
+    expect(data.invites).toHaveLength(1);
+    expect(data.invites[0]).toMatchObject({ id, active: true });
+  });
+
+  it("남의 슬롯은 공유 대상으로 넣을 수 없다", async () => {
+    await slotsPost(
+      post(
+        "http://localhost/api/slots",
+        { providerId: "openai", label: "내 키", apiKey: "sk-test-1234567890" },
+        cookieFor("alice"),
+      ),
+    );
+    const response = await invitesPost(
+      post("http://localhost/api/share/invites", { label: "팀", slotIds: ["slot_not_mine"], perDayCalls: 5, ttlDays: 7 }, cookieFor("bob")),
+    );
+    expect(response.status).toBe(403);
+  });
+
+  it("폐기한 초대는 목록에서 비활성이 된다", async () => {
+    const { id } = await createInvite("alice");
+    const response = await inviteDelete(
+      new Request(`http://localhost/api/share/invites/${id}`, {
+        method: "DELETE",
+        headers: { cookie: cookieFor("alice") },
+      }),
+      { params: Promise.resolve({ id }) },
+    );
+    expect(response.status).toBe(200);
+    const list = (await (await invitesGet(get("http://localhost/api/share/invites", cookieFor("alice")))).json()) as {
+      invites: Array<{ active: boolean }>;
+    };
+    expect(list.invites[0].active).toBe(false);
+  });
+
+  it("코드를 등록하면 사용 한도를 알려 준다", async () => {
+    const { code } = await createInvite("alice", { perDayCalls: 2 });
+    const response = await redeemPost(post("http://localhost/api/share/redeem", { code }, cookieFor("bob")));
+    expect(response.status).toBe(200);
+    const data = (await response.json()) as { joined: boolean; usage: { limit: number; remaining: number } };
+    expect(data.joined).toBe(true);
+    expect(data.usage).toMatchObject({ limit: 2, remaining: 2 });
+  });
+
+  it("엉터리 코드는 404", async () => {
+    const response = await redeemPost(
+      post("http://localhost/api/share/redeem", { code: "aaaaaaaaaaaaaaaaaaaa" }, cookieFor("bob")),
+    );
+    expect(response.status).toBe(404);
+  });
+});
+
+describe("shared proxy", () => {
+  async function ownerWithSlot(owner: string): Promise<void> {
+    const response = await slotsPost(
+      post(
+        "http://localhost/api/slots",
+        { providerId: "openai", label: "공유 키", apiKey: "sk-share-1234567890" },
+        cookieFor(owner),
+      ),
+    );
+    expect(response.status).toBe(201);
+  }
+
+  it("등록하지 않은 코드로는 호출할 수 없다", async () => {
+    await ownerWithSlot("alice");
+    const { code } = await createInvite("alice");
+    const response = await sharedProxyPost(
+      post(`http://localhost/api/v1/share/${code}`, { providerId: "openai", prompt: "hi" }, cookieFor("bob")),
+      { params: Promise.resolve({ code }) },
+    );
+    expect(response.status).toBe(403);
+  });
+
+  it("등록하면 소유자 슬롯으로 호출이 성공한다", async () => {
+    await ownerWithSlot("alice");
+    const { code } = await createInvite("alice");
+    await redeemPost(post("http://localhost/api/share/redeem", { code }, cookieFor("bob")));
+    const response = await sharedProxyPost(
+      post(`http://localhost/api/v1/share/${code}`, { providerId: "openai", prompt: "hi" }, cookieFor("bob")),
+      { params: Promise.resolve({ code }) },
+    );
+    const data = (await response.json()) as { ok: boolean; share: { usage: { used: number } } };
+    expect(response.status).toBe(200);
+    expect(data.ok).toBe(true);
+    expect(data.share.usage.used).toBe(1);
+  });
+
+  it("허용하지 않은 범주는 403", async () => {
+    await ownerWithSlot("alice");
+    const { code } = await createInvite("alice", { categories: ["maps"] });
+    await redeemPost(post("http://localhost/api/share/redeem", { code }, cookieFor("bob")));
+    const response = await sharedProxyPost(
+      post(`http://localhost/api/v1/share/${code}`, { providerId: "openai" }, cookieFor("bob")),
+      { params: Promise.resolve({ code }) },
+    );
+    expect(response.status).toBe(403);
+  });
+
+  it("일일 한도를 넘으면 429", async () => {
+    await ownerWithSlot("alice");
+    const { code } = await createInvite("alice", { perDayCalls: 1 });
+    await redeemPost(post("http://localhost/api/share/redeem", { code }, cookieFor("bob")));
+    const ctx = { params: Promise.resolve({ code }) };
+    const first = await sharedProxyPost(post(`http://localhost/api/v1/share/${code}`, { providerId: "openai" }, cookieFor("bob")), ctx);
+    expect(first.status).toBe(200);
+    const second = await sharedProxyPost(post(`http://localhost/api/v1/share/${code}`, { providerId: "openai" }, cookieFor("bob")), ctx);
+    expect(second.status).toBe(429);
+  });
+
+  it("폐기된 코드는 410", async () => {
+    await ownerWithSlot("alice");
+    const { code, id } = await createInvite("alice");
+    const revokeResponse = await inviteDelete(
+      new Request(`http://localhost/api/share/invites/${id}`, {
+        method: "DELETE",
+        headers: { cookie: cookieFor("alice") },
+      }),
+      { params: Promise.resolve({ id }) },
+    );
+    expect(revokeResponse.status).toBe(200);
+    const response = await sharedProxyPost(
+      post(`http://localhost/api/v1/share/${code}`, { providerId: "openai" }, cookieFor("bob")),
+      { params: Promise.resolve({ code }) },
+    );
+    expect(response.status).toBe(410);
+  });
+});
+
+describe("market api", () => {
+  const listingBody = {
+    name: "우리 날씨 API",
+    description: "동네 날씨",
+    category: "public-data",
+    endpointUrl: "https://api.example.com/weather",
+    creditsPerCall: 2,
+    freeDailyLimit: 3,
+  };
+
+  it("목록은 로그인 없이 볼 수 있다", async () => {
+    const response = await listingsGet(get("http://localhost/api/market/listings"));
+    expect(response.status).toBe(200);
+    const data = (await response.json()) as { listings: unknown[] };
+    expect(data.listings).toEqual([]);
+  });
+
+  it("등록은 로그인이 필요하다", async () => {
+    const response = await listingsPost(post("http://localhost/api/market/listings", listingBody));
+    expect(response.status).toBe(401);
+  });
+
+  it("등록하면 공개 목록과 내 지표에 나온다", async () => {
+    const created = await listingsPost(post("http://localhost/api/market/listings", listingBody, cookieFor("alice")));
+    expect(created.status).toBe(201);
+
+    const list = (await (await listingsGet(get("http://localhost/api/market/listings"))).json()) as {
+      listings: Array<{ name: string; creditsPerCall: number }>;
+    };
+    expect(list.listings).toHaveLength(1);
+    expect(list.listings[0]).toMatchObject({ name: "우리 날씨 API", creditsPerCall: 2 });
+
+    const mine = (await (await mineGet(get("http://localhost/api/market/listings/mine", cookieFor("alice")))).json()) as {
+      listings: Array<{ stats: { todayCalls: number }; estimatedRevenueKrw: number }>;
+      totalEstimatedRevenueKrw: number;
+    };
+    expect(mine.listings).toHaveLength(1);
+    expect(mine.listings[0].stats.todayCalls).toBe(0);
+    expect(mine.totalEstimatedRevenueKrw).toBe(0);
+  });
+
+  it("사설 주소는 등록되지 않는다", async () => {
+    const response = await listingsPost(
+      post(
+        "http://localhost/api/market/listings",
+        { ...listingBody, endpointUrl: "http://localhost:8080/internal" },
+        cookieFor("alice"),
+      ),
+    );
+    expect(response.status).toBe(422);
+  });
+
+  it("남의 목록은 중지할 수 없다", async () => {
+    const created = (await (
+      await listingsPost(post("http://localhost/api/market/listings", listingBody, cookieFor("alice")))
+    ).json()) as { listing: { id: string } };
+    const response = await listingPatch(
+      new Request(`http://localhost/api/market/listings/${created.listing.id}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json", cookie: cookieFor("bob") },
+        body: JSON.stringify({ status: "paused" }),
+      }),
+      { params: Promise.resolve({ id: created.listing.id }) },
+    );
+    expect(response.status).toBe(404);
+  });
+
+  it("모르는 목록 호출은 404", async () => {
+    const response = await marketCallPost(
+      post("http://localhost/api/v1/market/lst_abcdef12/call", {}, cookieFor("alice")),
+      { params: Promise.resolve({ id: "lst_abcdef12" }) },
+    );
+    expect(response.status).toBe(404);
+  });
+
+  it("형식이 틀린 목록 ID 는 400", async () => {
+    const response = await marketCallPost(
+      post("http://localhost/api/v1/market/not-a-listing/call", {}, cookieFor("alice")),
+      { params: Promise.resolve({ id: "not-a-listing" }) },
+    );
+    expect(response.status).toBe(400);
+  });
+});

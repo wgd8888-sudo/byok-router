@@ -2,14 +2,28 @@
  * 슬롯 저장소.
  *
  * - 기본: 인메모리(데모/로컬, 환경변수 0개로 100% 동작)
- * - Firestore: 같은 인터페이스 구현을 준비해 두었다(firestore-repo.ts).
- *   FIREBASE_PROJECT_ID + 인증 토큰이 있으면 자동으로 그쪽을 쓴다.
+ * - Firestore: 같은 인터페이스 구현(firestore-repo.ts). FIREBASE_PROJECT_ID + 자격증명이 있으면 자동 사용.
+ *
+ * 멀티테넌시: 저장소는 `ownerId` 로 스코프된다. `repository.forOwner(uid)` 로 그 사용자만의
+ * 뷰를 얻고, 그 뷰의 list/get/create 는 자기 문서만 본다. 관리자(admin)는 기존과 같은 전역 뷰다.
  */
 import { randomUUID } from "node:crypto";
 import { sealSecret, type MasterKey } from "./crypto";
 import { firestoreAuthMode, type FirestoreAuthMode } from "./firebase-auth";
+import { getProvider } from "./providers";
 import { evaluateSlot } from "./router-engine";
-import type { ProviderId, PublicSlot, RateCaps, SlotRecord, SlotTier } from "./types";
+import type {
+  ApiCategory,
+  CustomTarget,
+  ProviderId,
+  PublicSlot,
+  RateCaps,
+  SlotRecord,
+  SlotTier,
+} from "./types";
+
+/** 관리자 소유 슬롯의 ownerId. 기존 단일 테넌트 데이터와 호환된다. */
+export const ADMIN_OWNER_ID = "admin";
 
 export interface NewSlotInput {
   providerId: ProviderId;
@@ -21,6 +35,10 @@ export interface NewSlotInput {
   caps?: Partial<RateCaps>;
   /** 시드/마이그레이션용. 일반 등록 API 에서는 받지 않는다. */
   usedQuota?: number;
+  /** 생략하면 provider 의 카테고리. 커스텀 슬롯은 호출자가 지정한다. */
+  category?: ApiCategory;
+  /** 커스텀 REST 슬롯의 대상 정의. */
+  target?: CustomTarget | null;
 }
 
 export type SlotPatch = Partial<
@@ -43,12 +61,16 @@ export type SlotPatch = Partial<
 
 export interface SlotRepository {
   readonly kind: "memory" | "firestore";
+  /** 이 뷰가 보는 소유자. */
+  readonly ownerId: string;
+  /** 같은 저장소의 다른 소유자 뷰. */
+  forOwner(ownerId: string): SlotRepository;
   list(): Promise<SlotRecord[]>;
   get(id: string): Promise<SlotRecord | null>;
   create(input: NewSlotInput): Promise<SlotRecord>;
   update(id: string, patch: SlotPatch): Promise<SlotRecord | null>;
   remove(id: string): Promise<boolean>;
-  /** 같은 키 지문이 이미 있는지(중복 등록 감지). */
+  /** 같은 키 지문이 이미 있는지(중복 등록 감지). 이 소유자 안에서만 본다. */
   findByFingerprint(fingerprint: string): Promise<SlotRecord | null>;
 }
 
@@ -73,21 +95,36 @@ export function toPublicSlot(record: SlotRecord, now = Date.now()): PublicSlot {
 
 export class InMemorySlotRepository implements SlotRepository {
   readonly kind = "memory" as const;
-  private readonly records = new Map<string, SlotRecord>();
+  readonly ownerId: string;
+  private readonly records: Map<string, SlotRecord>;
 
   constructor(
     private readonly kek: MasterKey,
-    options: { seed?: boolean } = {},
+    options: { seed?: boolean; ownerId?: string; shared?: Map<string, SlotRecord> } = {},
   ) {
+    this.ownerId = options.ownerId ?? ADMIN_OWNER_ID;
+    this.records = options.shared ?? new Map<string, SlotRecord>();
     if (options.seed !== false) this.seedDemoSlots();
   }
 
+  forOwner(ownerId: string): SlotRepository {
+    return new InMemorySlotRepository(this.kek, {
+      seed: false,
+      ownerId,
+      shared: this.records,
+    });
+  }
+
   async list(): Promise<SlotRecord[]> {
-    return [...this.records.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    return [...this.records.values()]
+      .filter((record) => record.ownerId === this.ownerId)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }
 
   async get(id: string): Promise<SlotRecord | null> {
-    return this.records.get(id) ?? null;
+    const record = this.records.get(id);
+    if (!record || record.ownerId !== this.ownerId) return null;
+    return record;
   }
 
   async create(input: NewSlotInput): Promise<SlotRecord> {
@@ -96,6 +133,9 @@ export class InMemorySlotRepository implements SlotRepository {
     const envelope = sealSecret(input.apiKey, this.kek);
     const record: SlotRecord = {
       id,
+      ownerId: this.ownerId,
+      category: input.category ?? getProvider(input.providerId)?.category ?? "custom",
+      target: input.target ?? null,
       providerId: input.providerId,
       label: input.label.trim(),
       tier: input.tier ?? "personal",
@@ -107,7 +147,12 @@ export class InMemorySlotRepository implements SlotRepository {
       consecutiveFailures: 0,
       weight: input.weight ?? 1,
       caps: { ...DEFAULT_CAPS, ...(input.caps ?? {}) },
-      usage: { minuteWindowStart: now, minuteCalls: 0, dayKey: new Date(now).toISOString().slice(0, 10), dayCalls: 0 },
+      usage: {
+        minuteWindowStart: now,
+        minuteCalls: 0,
+        dayKey: new Date(now).toISOString().slice(0, 10),
+        dayCalls: 0,
+      },
       lastStatus: null,
       lastUsedAt: null,
       createdAt: new Date(now).toISOString(),
@@ -120,18 +165,21 @@ export class InMemorySlotRepository implements SlotRepository {
 
   async update(id: string, patch: SlotPatch): Promise<SlotRecord | null> {
     const current = this.records.get(id);
-    if (!current) return null;
+    if (!current || current.ownerId !== this.ownerId) return null;
     const next: SlotRecord = { ...current, ...patch };
     this.records.set(id, next);
     return next;
   }
 
   async remove(id: string): Promise<boolean> {
+    const current = this.records.get(id);
+    if (!current || current.ownerId !== this.ownerId) return false;
     return this.records.delete(id);
   }
 
   async findByFingerprint(fingerprint: string): Promise<SlotRecord | null> {
     for (const record of this.records.values()) {
+      if (record.ownerId !== this.ownerId) continue;
       if (record.envelope.fingerprint === fingerprint) return record;
     }
     return null;
@@ -192,6 +240,9 @@ export class InMemorySlotRepository implements SlotRepository {
       const createdAt = new Date(now - (index + 1) * 60_000).toISOString();
       this.records.set(id, {
         id,
+        ownerId: this.ownerId,
+        category: getProvider(seed.providerId)?.category ?? "ai",
+        target: null,
         providerId: seed.providerId,
         label: seed.label,
         tier: seed.tier ?? "personal",
@@ -203,7 +254,12 @@ export class InMemorySlotRepository implements SlotRepository {
         consecutiveFailures: 0,
         weight: seed.weight ?? 1,
         caps: { ...DEFAULT_CAPS, ...(seed.caps ?? {}) },
-        usage: { minuteWindowStart: now, minuteCalls: 0, dayKey: new Date(now).toISOString().slice(0, 10), dayCalls: 0 },
+        usage: {
+          minuteWindowStart: now,
+          minuteCalls: 0,
+          dayKey: new Date(now).toISOString().slice(0, 10),
+          dayCalls: 0,
+        },
         lastStatus: null,
         lastUsedAt: null,
         createdAt,

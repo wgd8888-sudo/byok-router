@@ -24,6 +24,8 @@ import {
   type ServiceAccount,
 } from "./firebase-auth";
 import type { NewSlotInput, SlotPatch, SlotRepository } from "./repository";
+import { ADMIN_OWNER_ID } from "./repository";
+import { getProvider } from "./providers";
 import type { SlotRecord } from "./types";
 
 type FsValue =
@@ -35,12 +37,16 @@ type FsValue =
   | { mapValue: { fields: Record<string, FsValue> } }
   | { arrayValue: { values: FsValue[] } };
 
-interface FsDocument {
+export interface FsDocument {
   name?: string;
   fields?: Record<string, FsValue>;
 }
 
 const COLLECTION = "slots";
+/** 사용자 슬롯은 `users/{uid}/slots`, 관리자는 기존 최상위 `slots` 컬렉션을 쓴다. */
+export function collectionPathFor(ownerId: string): string {
+  return ownerId === ADMIN_OWNER_ID ? COLLECTION : `users/${encodeURIComponent(ownerId)}/slots`;
+}
 
 export class FirestoreError extends Error {
   readonly status: number;
@@ -107,6 +113,7 @@ export interface FirestoreRepoDeps {
 export class FirestoreSlotRepository implements SlotRepository {
   readonly kind = "firestore" as const;
   readonly authMode: FirestoreAuthMode;
+  readonly ownerId: string;
   private readonly projectId: string;
   private readonly apiKey: string | null;
   private readonly staticToken: string | null;
@@ -114,12 +121,16 @@ export class FirestoreSlotRepository implements SlotRepository {
   private readonly emulator: string | null;
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
+  private readonly env: NodeJS.ProcessEnv;
 
   constructor(
     private readonly kek: MasterKey,
     env: NodeJS.ProcessEnv = process.env,
     deps: FirestoreRepoDeps = {},
+    ownerId: string = ADMIN_OWNER_ID,
   ) {
+    this.env = env;
+    this.ownerId = ownerId;
     this.projectId = env.FIREBASE_PROJECT_ID?.trim() ?? "";
     if (!this.projectId) throw new FirestoreError(500, "FIREBASE_PROJECT_ID 가 없습니다.");
 
@@ -138,8 +149,12 @@ export class FirestoreSlotRepository implements SlotRepository {
     this.now = deps.now ?? Date.now;
   }
 
+  forOwner(ownerId: string): SlotRepository {
+    return new FirestoreSlotRepository(this.kek, this.env, { fetchImpl: this.fetchImpl, now: this.now }, ownerId);
+  }
+
   private endpoint(path = "", query: Record<string, string> = {}): string {
-    const suffix = `/v1/projects/${this.projectId}/databases/(default)/documents/${COLLECTION}${path}`;
+    const suffix = `/v1/projects/${this.projectId}/databases/(default)/documents/${collectionPathFor(this.ownerId)}${path}`;
     const base = this.emulator
       ? `http://${this.emulator}${suffix}`
       : `https://firestore.googleapis.com${suffix}`;
@@ -222,6 +237,9 @@ export class FirestoreSlotRepository implements SlotRepository {
     const envelope = sealSecret(input.apiKey, this.kek);
     const record: SlotRecord = {
       id,
+      ownerId: this.ownerId,
+      category: input.category ?? getProvider(input.providerId)?.category ?? "custom",
+      target: input.target ?? null,
       providerId: input.providerId,
       label: input.label.trim(),
       tier: input.tier ?? "personal",
@@ -290,7 +308,12 @@ export class FirestoreSlotRepository implements SlotRepository {
     const name = document.name ?? "";
     const id = name.split("/").pop() ?? (data.id as string | undefined);
     if (!id || !data.providerId || !data.envelope) return null;
-    return { ...(data as unknown as SlotRecord), id };
+    const record = { ...(data as unknown as SlotRecord), id };
+    // 멀티테넌시 이전에 저장된 문서는 ownerId/category/target 이 없다.
+    if (!record.ownerId) record.ownerId = this.ownerId;
+    if (!record.category) record.category = getProvider(record.providerId)?.category ?? "custom";
+    if (record.target === undefined) record.target = null;
+    return record;
   }
 }
 

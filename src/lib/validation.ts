@@ -2,8 +2,17 @@
  * 요청 본문 검증(외부 라이브러리 없이).
  * 모든 API 입력은 여기를 통과한 값만 라우터로 들어간다.
  */
+import { assertCustomBaseUrl } from "./ssrf-guard";
 import { getProvider, isProviderId } from "./providers";
-import type { ProxyRequestInput, RateCaps, SimulatedFailure, SlotTier } from "./types";
+import type {
+  ApiCategory,
+  AuthMode,
+  CustomTarget,
+  ProxyRequestInput,
+  RateCaps,
+  SimulatedFailure,
+  SlotTier,
+} from "./types";
 
 export type ValidationResult<T> =
   | { ok: true; value: T }
@@ -17,6 +26,8 @@ export interface CreateSlotPayload {
   tier: SlotTier;
   weight: number;
   caps: RateCaps;
+  category: ApiCategory;
+  target: CustomTarget | null;
 }
 
 export interface SlotPatchPayload {
@@ -56,14 +67,77 @@ export function parseCreateSlot(input: unknown): ValidationResult<CreateSlotPayl
   }
 
   const apiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
-  if (apiKey.length < 8 || apiKey.length > MAX_API_KEY_LENGTH) {
-    return { ok: false, error: `API 키는 8~${MAX_API_KEY_LENGTH}자여야 합니다.`, field: "apiKey" };
-  }
-  if (/[\u0000-\u001f\u007f\s]/.test(apiKey)) {
-    return { ok: false, error: "API 키에 공백·제어문자가 있습니다.", field: "apiKey" };
+  const provider = getProvider(providerId);
+  let target: CustomTarget | null = null;
+
+  if (providerId === "custom") {
+    const rawTarget = asRecord(body.target);
+    if (!rawTarget) {
+      return { ok: false, error: "커스텀 API 는 기본 주소(baseUrl) 설정이 필요합니다.", field: "target" };
+    }
+    const rawBaseUrl = typeof rawTarget.baseUrl === "string" ? rawTarget.baseUrl.trim() : "";
+    try {
+      assertCustomBaseUrl(rawBaseUrl);
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : "기본 주소가 올바르지 않습니다.",
+        field: "target.baseUrl",
+      };
+    }
+    const authMode = parseAuthMode(rawTarget.authMode);
+    if (!authMode) {
+      return { ok: false, error: "지원하지 않는 인증 방식입니다.", field: "target.authMode" };
+    }
+    const headerName = sanitizeHeaderName(rawTarget.headerName);
+    if (headerName === false) {
+      return { ok: false, error: "헤더 이름이 올바르지 않습니다.", field: "target.headerName" };
+    }
+    const secretHeaderName = sanitizeHeaderName(rawTarget.secretHeaderName);
+    if (secretHeaderName === false) {
+      return { ok: false, error: "시크릿 헤더 이름이 올바르지 않습니다.", field: "target.secretHeaderName" };
+    }
+    const queryParam = sanitizeQueryParam(rawTarget.queryParam);
+    if (queryParam === false) {
+      return { ok: false, error: "쿼리 파라미터 이름이 올바르지 않습니다.", field: "target.queryParam" };
+    }
+    target = {
+      baseUrl: rawBaseUrl,
+      authMode,
+      headerName: headerName ?? undefined,
+      secretHeaderName: authMode === "header-pair" ? secretHeaderName ?? undefined : undefined,
+      queryParam: queryParam ?? undefined,
+    };
   }
 
-  const provider = getProvider(providerId);
+  const keyOptional = providerId === "custom" && target?.authMode === "none";
+  if (!keyOptional && (apiKey.length < 8 || apiKey.length > MAX_API_KEY_LENGTH)) {
+    return { ok: false, error: `API 키는 8~${MAX_API_KEY_LENGTH}자여야 합니다.`, field: "apiKey" };
+  }
+  if (apiKey.length > 0 && /[\u0000-\u001f\u007f\s]/.test(apiKey)) {
+    return { ok: false, error: "API 키에 공백·제어문자가 있습니다.", field: "apiKey" };
+  }
+  if (provider?.auth === "header-pair" && !apiKey.includes(":")) {
+    return {
+      ok: false,
+      error: "이 제공자는 `클라이언트 ID:시크릿` 형식으로 넣어야 합니다.",
+      field: "apiKey",
+    };
+  }
+  if (providerId === "custom" && (target?.authMode === "header-pair" || target?.authMode === "x-api-key")) {
+    if (target.authMode === "header-pair" && !apiKey.includes(":")) {
+      return { ok: false, error: "`키:시크릿` 형식이 필요합니다.", field: "apiKey" };
+    }
+  }
+
+  const category = typeof body.category === "string" ? (body.category as ApiCategory) : null;
+  const allowedCategories: ApiCategory[] = ["ai", "maps", "public-data", "search", "custom"];
+  if (category !== null && !allowedCategories.includes(category)) {
+    return { ok: false, error: "지원하지 않는 카테고리입니다.", field: "category" };
+  }
+  if (providerId !== "custom" && provider && category !== null && category !== provider.category) {
+    return { ok: false, error: "이 제공자의 카테고리와 다릅니다.", field: "category" };
+  }
   const quota = body.monthlyQuota === undefined ? 1_000 : body.monthlyQuota;
   if (!isIntInRange(quota, 1, 10_000_000)) {
     return { ok: false, error: "월 한도는 1~10,000,000 사이 정수여야 합니다.", field: "monthlyQuota" };
@@ -95,8 +169,33 @@ export function parseCreateSlot(input: unknown): ValidationResult<CreateSlotPayl
       tier,
       weight,
       caps: { perMinute, perDay },
+      category: category ?? provider?.category ?? "custom",
+      target,
     },
   };
+}
+
+const AUTH_MODES: AuthMode[] = ["bearer", "x-api-key", "query", "header-pair", "none"];
+const HEADER_NAME = /^[A-Za-z0-9-]{2,40}$/;
+const QUERY_PARAM = /^[A-Za-z0-9_.-]{2,40}$/;
+
+function parseAuthMode(value: unknown): AuthMode | null {
+  return typeof value === "string" && (AUTH_MODES as string[]).includes(value) ? (value as AuthMode) : null;
+}
+
+/** 유효하면 이름, 비었으면 null, 잘못됐으면 false. */
+function sanitizeHeaderName(value: unknown): string | null | false {
+  if (value === undefined || value === null || value === "") return null;
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  return HEADER_NAME.test(trimmed) ? trimmed : false;
+}
+
+function sanitizeQueryParam(value: unknown): string | null | false {
+  if (value === undefined || value === null || value === "") return null;
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  return QUERY_PARAM.test(trimmed) ? trimmed : false;
 }
 
 export function parseSlotPatch(input: unknown): ValidationResult<SlotPatchPayload> {
@@ -206,6 +305,8 @@ export function parseProxyRequest(input: unknown): ValidationResult<ProxyRequest
     ok: true,
     value: {
       providerId,
+      slotId:
+        typeof body.slotId === "string" && isSafeSlotId(body.slotId) ? body.slotId : undefined,
       path: rawPath,
       method,
       body: body.body,

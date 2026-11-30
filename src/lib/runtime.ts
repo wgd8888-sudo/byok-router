@@ -23,6 +23,11 @@ export function isLiveMode(env: NodeJS.ProcessEnv = process.env): boolean {
   return env.BYOK_LIVE_PROXY === "1" && Boolean(env.BYOK_MASTER_KEY?.trim());
 }
 
+export async function getOwnerRepository(ownerId: string): Promise<SlotRepository> {
+  const runtime = await getRuntime();
+  return runtime.repository.forOwner(ownerId);
+}
+
 export async function getRuntime(): Promise<Runtime> {
   const kek = resolveMasterKey();
   const repository = await getRepository(kek);
@@ -40,19 +45,23 @@ export async function getRuntime(): Promise<Runtime> {
   };
 }
 
-/** 프록시 실행 진입점. 데모 모드에서만 장애 주입을 허용한다. */
-export async function proxyWithRuntime(input: ProxyRequestInput): Promise<ProxyResult> {
+/** 프록시 실행 진입점. 데모 모드에서만 장애 주입을 허용한다. ownerId 로 테넌트를 좁힌다. */
+export async function proxyWithRuntime(
+  input: ProxyRequestInput,
+  options: { ownerId?: string; allowedSlotIds?: string[] } = {},
+): Promise<ProxyResult> {
   const runtime = await getRuntime();
   const demo = runtime.mode === "demo";
 
   const deps: ProxyDeps = {
-    repository: runtime.repository,
+    repository: options.ownerId ? runtime.repository.forOwner(options.ownerId) : runtime.repository,
     kek: runtime.kek,
     demo,
     transport: demo
       ? createDemoTransport({ failures: input.simulate?.failures, rateLimitHeaders: true })
       : fetchTransport,
     random: Math.random,
+    allowedSlotIds: options.allowedSlotIds,
   };
 
   return runProxy(input, deps);

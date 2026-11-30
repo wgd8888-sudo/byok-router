@@ -12,7 +12,33 @@ export type ProviderId =
   | "google"
   | "groq"
   | "openrouter"
-  | "kakao";
+  | "kakao"
+  | "kakao-map"
+  | "vworld"
+  | "datago"
+  | "naver-search"
+  | "custom";
+
+/** 키를 등록할 수 있는 API 분류. 화면에서는 이 다섯 묶음으로 보여 준다. */
+export type ApiCategory = "ai" | "maps" | "public-data" | "search" | "custom";
+
+/** 업스트림에 키를 붙이는 방식. */
+export type AuthMode = "bearer" | "x-api-key" | "query" | "header-pair" | "kakao" | "none";
+
+/**
+ * 사용자가 직접 넣은 REST 엔드포인트(커스텀 API)의 대상 정의.
+ * baseUrl 은 https 오리진(+경로 접두사)이고, 경로는 baseUrl 아래로만 붙는다.
+ */
+export interface CustomTarget {
+  baseUrl: string;
+  authMode: AuthMode;
+  /** x-api-key · header-pair 에서 키를 담을 헤더 이름. */
+  headerName?: string;
+  /** query 방식에서 키를 담을 쿼리 파라미터 이름. */
+  queryParam?: string;
+  /** header-pair 에서 시크릿을 담을 헤더 이름(키 값은 `id:secret` 형식). */
+  secretHeaderName?: string;
+}
 
 export type SlotTier = "personal" | "pool";
 
@@ -80,6 +106,12 @@ export interface UpstreamLimits {
 /** 클라이언트로 내보내도 되는 슬롯 상태(키 원문·암호문·지문 제외). */
 export interface SlotState {
   id: string;
+  /** 이 슬롯을 소유한 사용자(관리자는 "admin"). */
+  ownerId: string;
+  /** 키의 API 분류 — 공유·마켓의 허용 범위 판정에 쓴다. */
+  category: ApiCategory;
+  /** 커스텀 REST 슬롯일 때의 대상. 프리셋 슬롯은 null. */
+  target: CustomTarget | null;
   providerId: ProviderId;
   label: string;
   tier: SlotTier;
@@ -147,6 +179,8 @@ export type SimulatedFailure = 429 | 500 | 401;
 
 export interface ProxyRequestInput {
   providerId: ProviderId;
+  /** 커스텀 엔드포인트를 지정 호출할 때의 슬롯 ID(선택). */
+  slotId?: string;
   /** 생략하면 provider 의 defaultPath 를 쓴다. */
   path?: string;
   method?: "POST" | "GET";

@@ -20,6 +20,9 @@ const NOW = Date.UTC(2026, 10, 30, 3, 0, 0);
 function makeSlot(overrides: Partial<SlotState> & { id: string }): SlotState {
   const now = NOW;
   return {
+    ownerId: "admin",
+    category: "ai",
+    target: null,
     providerId: "openai",
     label: overrides.id,
     tier: "personal",

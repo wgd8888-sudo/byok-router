@@ -96,7 +96,7 @@ export function isBlockedHostname(hostname: string): boolean {
  */
 export function assertSafeOutboundUrl(
   raw: string,
-  options: { allowedHosts?: ReadonlySet<string> } = {},
+  options: { allowedHosts?: ReadonlySet<string>; allowAnyHost?: boolean } = {},
 ): URL {
   if (typeof raw !== "string" || raw.length === 0 || raw.length > MAX_URL_LENGTH) {
     throw new SsrfError("invalid_url", "URL 이 비었거나 너무 깁니다.");
@@ -130,9 +130,11 @@ export function assertSafeOutboundUrl(
     throw new SsrfError("private_address", "사설망·내부 호스트로는 나갈 수 없습니다.");
   }
 
-  const allowed = options.allowedHosts ?? ALLOWED_HOSTS;
-  if (!allowed.has(url.hostname.toLowerCase())) {
-    throw new SsrfError("host_not_allowlisted", "등록된 공식 엔드포인트가 아닙니다.");
+  if (!options.allowAnyHost) {
+    const allowed = options.allowedHosts ?? ALLOWED_HOSTS;
+    if (!allowed.has(url.hostname.toLowerCase())) {
+      throw new SsrfError("host_not_allowlisted", "등록된 공식 엔드포인트가 아닙니다.");
+    }
   }
 
   const decodedPath = safeDecode(url.pathname);
@@ -180,6 +182,8 @@ export function assertProviderPath(providerId: ProviderId, path: string): string
   }
 
   const matches = provider.allowedPathPrefixes.some((prefix) => {
+    // "/" 는 그 호스트의 모든 경로를 뜻한다(공공데이터포털처럼 서비스마다 경로가 다른 경우).
+    if (prefix === "/") return true;
     if (!decodedPath.startsWith(prefix)) return false;
     const rest = decodedPath.slice(prefix.length);
     return rest === "" || rest.startsWith("/") || rest.startsWith(":");
@@ -215,6 +219,63 @@ export function buildProviderUrl(providerId: ProviderId, path: string): URL {
   url.pathname = pathname;
   url.search = query;
   return assertSafeOutboundUrl(url.toString());
+}
+
+/**
+ * 사용자가 직접 넣은 커스텀 엔드포인트 baseUrl 검증.
+ * 프리셋 화이트리스트 대신 "https + 공인 호스트 + 금지 문자 없음" 을 요구한다.
+ */
+export function assertCustomBaseUrl(raw: string): URL {
+  if (typeof raw !== "string" || raw.trim().length === 0) {
+    throw new SsrfError("invalid_url", "커스텀 엔드포인트 주소가 필요합니다.");
+  }
+  const url = assertSafeOutboundUrl(raw.trim(), { allowAnyHost: true });
+  if (url.search.length > 0 || url.hash.length > 0) {
+    throw new SsrfError("invalid_url", "기본 주소에는 쿼리·프래그먼트를 넣을 수 없습니다.");
+  }
+  if (url.pathname.length > 1 && url.pathname.endsWith("/")) {
+    url.pathname = url.pathname.replace(/\/+$/, "");
+  }
+  return url;
+}
+
+/** 커스텀 호출 경로. 단일 `/` 시작, 상위 이동·이중 슬래시·스킴 금지. */
+export function assertGenericPath(path: string): string {
+  if (typeof path !== "string" || path.length === 0 || path.length > 512) {
+    throw new SsrfError("path_not_allowed", "path 가 비었거나 너무 깁니다.");
+  }
+  if (/[\u0000-\u001f\u007f\s\\]/.test(path)) {
+    throw new SsrfError("path_not_allowed", "path 에 허용되지 않는 문자가 있습니다.");
+  }
+  if (!path.startsWith("/") || path.startsWith("//")) {
+    throw new SsrfError("path_not_allowed", "path 는 단일 '/' 로 시작해야 합니다.");
+  }
+  if (/^\/[a-z][a-z0-9+.-]*:/i.test(path)) {
+    throw new SsrfError("path_not_allowed", "path 에 스킴을 넣을 수 없습니다.");
+  }
+  const decoded = safeDecode(path);
+  if (decoded.includes("..") || decoded.includes("%2f") || decoded.includes("%2e")) {
+    throw new SsrfError("path_not_allowed", "경로에 상위 이동 문자열이 있습니다.");
+  }
+  if (path.includes("//")) {
+    throw new SsrfError("path_not_allowed", "경로에 이중 슬래시가 있습니다.");
+  }
+  return path;
+}
+
+/** 커스텀 baseUrl + path 로 최종 URL 을 만든다. 마지막에 다시 한 번 검사한다. */
+export function buildCustomUrl(baseUrl: string, path: string): URL {
+  const base = assertCustomBaseUrl(baseUrl);
+  const normalized = assertGenericPath(path);
+  const queryIndex = normalized.indexOf("?");
+  const pathname = queryIndex === -1 ? normalized : normalized.slice(0, queryIndex);
+  const query = queryIndex === -1 ? "" : normalized.slice(queryIndex + 1);
+
+  const combinedPath = `${base.pathname === "/" ? "" : base.pathname}${pathname}`;
+  const url = new URL(base.origin);
+  url.pathname = combinedPath;
+  url.search = query;
+  return assertSafeOutboundUrl(url.toString(), { allowAnyHost: true });
 }
 
 /**

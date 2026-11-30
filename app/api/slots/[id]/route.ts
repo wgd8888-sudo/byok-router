@@ -1,5 +1,5 @@
 import { appendAudit } from "@/src/lib/audit";
-import { requireAdminSession } from "@/src/lib/auth";
+import { requirePrincipal } from "@/src/lib/session-user";
 import { jsonError, jsonOk, readJsonBody } from "@/src/lib/http";
 import { getRuntime } from "@/src/lib/runtime";
 import { toPublicSlot, type SlotPatch } from "@/src/lib/repository";
@@ -10,21 +10,22 @@ export const dynamic = "force-dynamic";
 type RouteContext = { params: Promise<{ id: string }> };
 
 export async function GET(request: Request, context: RouteContext): Promise<Response> {
-  const denied = requireAdminSession(request);
-  if (denied) return denied;
+  const guard = requirePrincipal(request);
+  if ("response" in guard) return guard.response;
 
   const { id } = await context.params;
   if (!isSafeSlotId(id)) return jsonError(400, "invalid_slot_id", "슬롯 ID 형식이 올바르지 않습니다.");
 
   const runtime = await getRuntime();
-  const record = await runtime.repository.get(id);
+  const repository = runtime.repository.forOwner(guard.principal.ownerId);
+  const record = await repository.get(id);
   if (!record) return jsonError(404, "slot_not_found", "슬롯을 찾을 수 없습니다.");
   return jsonOk({ slot: toPublicSlot(record) });
 }
 
 export async function PATCH(request: Request, context: RouteContext): Promise<Response> {
-  const denied = requireAdminSession(request);
-  if (denied) return denied;
+  const guard = requirePrincipal(request);
+  if ("response" in guard) return guard.response;
 
   const { id } = await context.params;
   if (!isSafeSlotId(id)) return jsonError(400, "invalid_slot_id", "슬롯 ID 형식이 올바르지 않습니다.");
@@ -38,7 +39,8 @@ export async function PATCH(request: Request, context: RouteContext): Promise<Re
   }
 
   const runtime = await getRuntime();
-  const current = await runtime.repository.get(id);
+  const repository = runtime.repository.forOwner(guard.principal.ownerId);
+  const current = await repository.get(id);
   if (!current) return jsonError(404, "slot_not_found", "슬롯을 찾을 수 없습니다.");
 
   const patch: SlotPatch = {};
@@ -48,7 +50,7 @@ export async function PATCH(request: Request, context: RouteContext): Promise<Re
   if (parsed.value.weight !== undefined) patch.weight = parsed.value.weight;
   if (parsed.value.caps) patch.caps = { ...current.caps, ...parsed.value.caps };
 
-  const updated = await runtime.repository.update(id, patch);
+  const updated = await repository.update(id, patch);
   if (!updated) return jsonError(404, "slot_not_found", "슬롯을 찾을 수 없습니다.");
 
   if (parsed.value.enabled !== undefined && parsed.value.enabled !== current.enabled) {
@@ -64,17 +66,18 @@ export async function PATCH(request: Request, context: RouteContext): Promise<Re
 }
 
 export async function DELETE(request: Request, context: RouteContext): Promise<Response> {
-  const denied = requireAdminSession(request);
-  if (denied) return denied;
+  const guard = requirePrincipal(request);
+  if ("response" in guard) return guard.response;
 
   const { id } = await context.params;
   if (!isSafeSlotId(id)) return jsonError(400, "invalid_slot_id", "슬롯 ID 형식이 올바르지 않습니다.");
 
   const runtime = await getRuntime();
-  const current = await runtime.repository.get(id);
+  const repository = runtime.repository.forOwner(guard.principal.ownerId);
+  const current = await repository.get(id);
   if (!current) return jsonError(404, "slot_not_found", "슬롯을 찾을 수 없습니다.");
 
-  const removed = await runtime.repository.remove(id);
+  const removed = await repository.remove(id);
   if (!removed) return jsonError(404, "slot_not_found", "슬롯을 찾을 수 없습니다.");
 
   appendAudit({

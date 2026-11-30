@@ -1,0 +1,286 @@
+"use client";
+
+import { CircleAlert, LoaderCircle, Plus, RefreshCw, ShoppingBag, Square } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import type { FormEvent } from "react";
+import { CATEGORY_META, CATEGORY_ORDER } from "@/src/lib/providers";
+import type { ApiCategory } from "@/src/lib/types";
+
+interface Listing {
+  id: string;
+  ownerLabel: string;
+  name: string;
+  description: string;
+  category: ApiCategory;
+  endpointUrl: string;
+  creditsPerCall: number;
+  creditValueKrw: number;
+  freeDailyLimit: number;
+  payoutUrl: string | null;
+  docsUrl: string | null;
+  status: "active" | "paused";
+}
+
+interface MyListing extends Listing {
+  stats: { todayCalls: number; weekCalls: number; totalCalls: number; credits: number };
+  estimatedRevenueKrw: number;
+}
+
+const inputClass =
+  "w-full rounded-xl border border-line bg-canvas px-3 py-2 text-sm outline-none transition focus:border-accent/60 focus:ring-2 focus:ring-accent/20";
+
+export function MarketBoard() {
+  const [listings, setListings] = useState<Listing[]>([]);
+  const [mine, setMine] = useState<MyListing[]>([]);
+  const [signedIn, setSignedIn] = useState<boolean | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [message, setMessage] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
+
+  const [name, setName] = useState("");
+  const [description, setDescription] = useState("");
+  const [category, setCategory] = useState<ApiCategory>("custom");
+  const [endpointUrl, setEndpointUrl] = useState("");
+  const [credits, setCredits] = useState("1");
+  const [freeLimit, setFreeLimit] = useState("20");
+  const [payoutUrl, setPayoutUrl] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [listResponse, sessionResponse] = await Promise.all([
+        fetch("/api/market/listings", { cache: "no-store" }),
+        fetch("/api/auth/session", { cache: "no-store" }),
+      ]);
+      const listData = (await listResponse.json()) as { listings: Listing[] };
+      setListings(listData.listings ?? []);
+      const session = (await sessionResponse.json()) as { authenticated: boolean };
+      setSignedIn(session.authenticated);
+      if (session.authenticated) {
+        const mineResponse = await fetch("/api/market/listings/mine", { cache: "no-store" });
+        if (mineResponse.ok) {
+          const mineData = (await mineResponse.json()) as { listings: MyListing[] };
+          setMine(mineData.listings ?? []);
+        }
+      }
+    } catch {
+      setMessage({ kind: "error", text: "목록을 불러오지 못했습니다." });
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  async function create(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setBusy(true);
+    setMessage(null);
+    try {
+      const response = await fetch("/api/market/listings", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          name,
+          description,
+          category,
+          endpointUrl,
+          creditsPerCall: Number(credits),
+          freeDailyLimit: Number(freeLimit),
+          payoutUrl: payoutUrl.trim() || null,
+        }),
+      });
+      const data = (await response.json().catch(() => null)) as { error?: { message?: string } } | null;
+      if (!response.ok) {
+        setMessage({ kind: "error", text: data?.error?.message ?? "등록하지 못했습니다." });
+        return;
+      }
+      setMessage({ kind: "ok", text: "마켓에 올렸습니다." });
+      setName("");
+      setDescription("");
+      setEndpointUrl("");
+      setPayoutUrl("");
+      await load();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function setStatus(listing: MyListing, status: "active" | "paused") {
+    await fetch(`/api/market/listings/${listing.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ status }),
+    });
+    await load();
+  }
+
+  return (
+    <div className="mx-auto max-w-5xl px-5 pb-16 pt-8">
+      <div className="mb-6 flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <p className="text-[11px] font-semibold uppercase tracking-wider text-muted">공식 API 공유 마켓</p>
+          <h1 className="mt-1 text-2xl font-bold tracking-tight">내가 만든 API를 필요한 사람에게</h1>
+          <p className="mt-1 max-w-2xl text-xs leading-relaxed text-muted">
+            본인이 소유·개발한 API만 올릴 수 있습니다. 호출당 크레딧과 일일 무료 한도를 정하고, 사용량·예상 수익을
+            확인하세요. 결제 정보는 받지 않고 후원·어필리에이트 링크만 연결합니다.
+          </p>
+        </div>
+        <button
+          className="inline-flex items-center gap-1.5 rounded-xl border border-line bg-panel px-3 py-2 text-xs text-muted hover:text-ink"
+          onClick={() => void load()}
+          type="button"
+        >
+          <RefreshCw className="h-3.5 w-3.5" /> 새로고침
+        </button>
+      </div>
+
+      {message ? (
+        <p
+          className={`mb-4 flex items-center gap-2 rounded-xl border px-4 py-2.5 text-xs ${
+            message.kind === "ok" ? "border-accent/30 bg-accent-soft text-accent" : "border-bad/30 bg-bad-soft text-bad"
+          }`}
+        >
+          <CircleAlert className="h-4 w-4" /> {message.text}
+        </p>
+      ) : null}
+
+      <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_360px]">
+        <section className="space-y-3">
+          <h2 className="flex items-center gap-2 text-base font-semibold">
+            <ShoppingBag className="h-4 w-4 text-accent" /> 공개된 API ({listings.length})
+          </h2>
+          {loading ? (
+            <p className="flex items-center gap-2 rounded-2xl border border-line bg-panel px-4 py-10 text-xs text-muted">
+              <LoaderCircle className="h-4 w-4 animate-spin" /> 불러오는 중…
+            </p>
+          ) : listings.length === 0 ? (
+            <p className="rounded-2xl border border-dashed border-line bg-panel px-6 py-12 text-center text-xs text-muted">
+              아직 공개된 API 가 없습니다. 첫 번째로 올려 보세요.
+            </p>
+          ) : (
+            listings.map((listing) => (
+              <article className="rounded-2xl border border-line bg-panel p-4" key={listing.id}>
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="text-sm font-semibold">{listing.name}</p>
+                  <span className="rounded-md border border-line bg-panel-2 px-1.5 py-0.5 text-[10px] text-muted">
+                    {CATEGORY_META[listing.category]?.label ?? listing.category}
+                  </span>
+                  <span className="mono rounded-md bg-accent-soft px-1.5 py-0.5 text-[10px] text-accent">
+                    무료 {listing.freeDailyLimit}회/일 · {listing.creditsPerCall}크레딧/호출
+                  </span>
+                </div>
+                <p className="mt-1 text-xs leading-relaxed text-muted">{listing.description || "설명 없음"}</p>
+                <p className="mono mt-2 truncate text-[10px] text-muted">{listing.endpointUrl}</p>
+                <div className="mt-2 flex flex-wrap items-center gap-3 text-[10px] text-muted">
+                  <span>올린 사람 {listing.ownerLabel || "익명"}</span>
+                  {listing.docsUrl ? (
+                    <a className="underline decoration-dotted underline-offset-4" href={listing.docsUrl} rel="noreferrer" target="_blank">
+                      문서
+                    </a>
+                  ) : null}
+                  {listing.payoutUrl ? (
+                    <a className="underline decoration-dotted underline-offset-4" href={listing.payoutUrl} rel="noreferrer" target="_blank">
+                      후원하기
+                    </a>
+                  ) : null}
+                </div>
+              </article>
+            ))
+          )}
+        </section>
+
+        <div className="space-y-4">
+          <form className="rounded-3xl border border-line bg-panel p-5" onSubmit={create}>
+            <h2 className="flex items-center gap-2 text-sm font-semibold">
+              <Plus className="h-4 w-4 text-accent" /> 내 API 올리기
+            </h2>
+            {signedIn === false ? (
+              <p className="mt-2 text-[11px] text-muted">로그인하면 올릴 수 있습니다.</p>
+            ) : null}
+            <div className="mt-3 space-y-2">
+              <input className={inputClass} onChange={(e) => setName(e.target.value)} placeholder="이름 (예: 우리 회사 날씨 API)" required value={name} />
+              <textarea
+                className={`${inputClass} min-h-[70px]`}
+                onChange={(e) => setDescription(e.target.value)}
+                placeholder="무엇을 하는 API 인지 한두 줄로"
+                value={description}
+              />
+              <select className={inputClass} onChange={(e) => setCategory(e.target.value as ApiCategory)} value={category}>
+                {CATEGORY_ORDER.map((key) => (
+                  <option key={key} value={key}>
+                    {CATEGORY_META[key].label}
+                  </option>
+                ))}
+              </select>
+              <input
+                className={inputClass}
+                onChange={(e) => setEndpointUrl(e.target.value)}
+                placeholder="https://api.mydomain.com/v1/..."
+                required
+                type="url"
+                value={endpointUrl}
+              />
+              <div className="grid grid-cols-2 gap-2">
+                <label className="text-[10px] text-muted">
+                  호출당 크레딧
+                  <input className={`${inputClass} mt-1`} min={0} onChange={(e) => setCredits(e.target.value)} type="number" value={credits} />
+                </label>
+                <label className="text-[10px] text-muted">
+                  일일 무료
+                  <input className={`${inputClass} mt-1`} min={0} onChange={(e) => setFreeLimit(e.target.value)} type="number" value={freeLimit} />
+                </label>
+              </div>
+              <input
+                className={inputClass}
+                onChange={(e) => setPayoutUrl(e.target.value)}
+                placeholder="후원/어필리에이트 링크 (선택)"
+                type="url"
+                value={payoutUrl}
+              />
+            </div>
+            <button
+              className="mt-4 inline-flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-emerald-500 to-cyan-600 px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-60"
+              disabled={busy || signedIn === false}
+              type="submit"
+            >
+              {busy ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
+              마켓에 올리기
+            </button>
+          </form>
+
+          <div className="rounded-3xl border border-line bg-panel p-5">
+            <h2 className="text-sm font-semibold">내가 올린 API</h2>
+            {mine.length === 0 ? (
+              <p className="mt-2 text-[11px] text-muted">아직 없습니다.</p>
+            ) : (
+              <ul className="mt-3 space-y-2">
+                {mine.map((listing) => (
+                  <li className="rounded-xl border border-line bg-panel-2 p-3" key={listing.id}>
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="truncate text-[11px] font-semibold">{listing.name}</p>
+                      <button
+                        className="inline-flex items-center gap-1 rounded-md border border-line px-1.5 py-0.5 text-[10px] text-muted hover:text-ink"
+                        onClick={() => void setStatus(listing, listing.status === "active" ? "paused" : "active")}
+                        type="button"
+                      >
+                        <Square className="h-2.5 w-2.5" />
+                        {listing.status === "active" ? "중지" : "공개"}
+                      </button>
+                    </div>
+                    <p className="mono mt-1 text-[10px] text-muted">
+                      오늘 {listing.stats.todayCalls} · 주 {listing.stats.weekCalls} · 누적 {listing.stats.totalCalls}
+                    </p>
+                    <p className="mt-0.5 text-[10px] text-accent">예상 수익 {listing.estimatedRevenueKrw.toLocaleString()}원</p>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

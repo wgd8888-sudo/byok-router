@@ -76,6 +76,11 @@ function sessionSigningKey(env: NodeJS.ProcessEnv): { key: Buffer; source: Sessi
   return { key: hashInto(SESSION_KEY_LABEL, "byok-local-demo-session"), source: "demo" };
 }
 
+/** 세션 서명 키(관리자·사용자 세션이 같은 키를 쓰되 라벨을 달리해 토큰을 구분한다). */
+export function sessionKeyFor(env: NodeJS.ProcessEnv = process.env): { key: Buffer; source: SessionSecretSource } {
+  return sessionSigningKey(env);
+}
+
 export function authConfig(env: NodeJS.ProcessEnv = process.env): AuthConfig {
   const { source } = sessionSigningKey(env);
   return {

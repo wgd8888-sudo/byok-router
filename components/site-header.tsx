@@ -7,7 +7,8 @@ import { useState } from "react";
 import { ThemeToggle } from "@/components/theme-toggle";
 
 const NAV = [
-  { href: "/", label: "대시보드" },
+  { href: "/dashboard", label: "대시보드" },
+  { href: "/market", label: "API 마켓" },
   { href: "/architecture", label: "아키텍처" },
   { href: "/roadmap", label: "로드맵" },
 ];

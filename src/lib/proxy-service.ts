@@ -31,13 +31,16 @@ import {
 } from "./router-engine";
 import {
   SsrfError,
+  assertGenericPath,
   assertMethodAllowed,
   assertProviderPath,
   assertPublicResolution,
+  buildCustomUrl,
   buildProviderUrl,
 } from "./ssrf-guard";
 import type { Transport, TransportResponse } from "./transport";
 import type {
+  CustomTarget,
   ProxyRequestInput,
   ProxyResult,
   ProxyTraceStep,
@@ -58,6 +61,8 @@ export interface ProxyDeps {
   /** 라이브 모드에서 DNS 재바인딩 검사용. 미지정 시 node:dns 기본 resolver. */
   resolve?: (host: string) => Promise<Array<{ address: string }>>;
   maxAttempts?: number;
+  /** 공유 코드로 호출할 때: 소유자 슬롯 중 이 목록만 쓴다. */
+  allowedSlotIds?: string[];
 }
 
 const UPSTREAM_TIMEOUT_MS = 20_000;
@@ -97,7 +102,11 @@ export async function runProxy(input: ProxyRequestInput, deps: ProxyDeps): Promi
 
   let path: string;
   try {
-    path = assertProviderPath(provider.id, input.path || provider.defaultPath);
+    // 커스텀 엔드포인트는 사용자가 경로를 정한다(https·호스트 검사는 URL 생성 때 다시 한다).
+    path =
+      provider.id === "custom"
+        ? assertGenericPath(input.path || "/")
+        : assertProviderPath(provider.id, input.path || provider.defaultPath);
   } catch (error) {
     const message = error instanceof SsrfError ? error.message : "허용되지 않은 경로입니다.";
     record({ event: "proxy.ssrf_blocked", providerId: provider.id, note: message });
@@ -134,9 +143,12 @@ export async function runProxy(input: ProxyRequestInput, deps: ProxyDeps): Promi
   const maxAttempts = deps.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    const remaining = slots.filter(
-      (slot) => slot.providerId === provider.id && !attempted.has(slot.id),
-    );
+    const remaining = slots.filter((slot) => {
+      if (attempted.has(slot.id)) return false;
+      if (deps.allowedSlotIds && !deps.allowedSlotIds.includes(slot.id)) return false;
+      if (input.slotId) return slot.id === input.slotId;
+      return slot.providerId === provider.id;
+    });
     const plan = planRoute(remaining, { now: now(), random, providerId: provider.id });
     const chosen = plan.chosen;
     if (!chosen) break;
@@ -180,7 +192,10 @@ export async function runProxy(input: ProxyRequestInput, deps: ProxyDeps): Promi
 
     let url: URL;
     try {
-      url = buildProviderUrl(provider.id, path);
+      // 슬롯이 커스텀 대상이면 그 baseUrl 로, 아니면 provider 프리셋으로 만든다.
+      url = current.target
+        ? buildCustomUrl(current.target.baseUrl, path)
+        : buildProviderUrl(provider.id, path);
       if (deps.demo === false) {
         await assertPublicResolution(url.hostname, deps.resolve);
       }
@@ -191,8 +206,16 @@ export async function runProxy(input: ProxyRequestInput, deps: ProxyDeps): Promi
       return fail(400, "ssrf_blocked", message);
     }
 
-    const headers = buildAuthHeaders(provider, rawKey);
-    if (provider.auth === "query") url.searchParams.set("key", rawKey);
+    const headers = current.target
+      ? buildTargetAuthHeaders(current.target, rawKey)
+      : buildAuthHeaders(provider, rawKey);
+    if (current.target) {
+      if (current.target.authMode === "query") {
+        url.searchParams.set(current.target.queryParam || "key", rawKey);
+      }
+    } else if (provider.auth === "query") {
+      url.searchParams.set(provider.queryParam || "key", rawKey);
+    }
 
     const attemptStarted = now();
     let response: TransportResponse;
@@ -369,8 +392,35 @@ export function buildAuthHeaders(provider: ProviderDef, apiKey: string): Record<
   };
   if (provider.auth === "bearer") headers.authorization = `Bearer ${apiKey}`;
   if (provider.auth === "x-api-key") {
-    headers["x-api-key"] = apiKey;
+    headers[provider.headerPair?.id ?? "x-api-key"] = apiKey;
     if (provider.id === "anthropic") headers["anthropic-version"] = "2023-06-01";
+  }
+  if (provider.auth === "kakao") headers.authorization = `KakaoAK ${apiKey}`;
+  if (provider.auth === "header-pair" && provider.headerPair) {
+    const separator = apiKey.indexOf(":");
+    const idPart = separator === -1 ? apiKey : apiKey.slice(0, separator);
+    const secretPart = separator === -1 ? "" : apiKey.slice(separator + 1);
+    headers[provider.headerPair.id] = idPart;
+    headers[provider.headerPair.secret] = secretPart;
+  }
+  return headers;
+}
+
+/** 커스텀 REST 슬롯의 인증 헤더. `헤더1:헤더2` 형식이면 첫 콜론에서 나눈다. */
+export function buildTargetAuthHeaders(target: CustomTarget, apiKey: string): Record<string, string> {
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    accept: "application/json",
+    "user-agent": "byok-router/0.1 (+https://github.com/wgd8888-sudo/byok-router)",
+  };
+  const headerName = target.headerName || "x-api-key";
+  if (target.authMode === "bearer") headers.authorization = `Bearer ${apiKey}`;
+  if (target.authMode === "x-api-key") headers[headerName] = apiKey;
+  if (target.authMode === "kakao") headers.authorization = `KakaoAK ${apiKey}`;
+  if (target.authMode === "header-pair") {
+    const separator = apiKey.indexOf(":");
+    headers[headerName] = separator === -1 ? apiKey : apiKey.slice(0, separator);
+    headers[target.secretHeaderName || "x-api-secret"] = separator === -1 ? "" : apiKey.slice(separator + 1);
   }
   return headers;
 }

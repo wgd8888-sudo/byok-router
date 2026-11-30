@@ -39,6 +39,9 @@ function json(body: unknown, status = 200): Response {
 function sampleRecord(id = "slot_abc"): SlotRecord {
   return {
     id,
+    ownerId: "admin",
+    category: "ai",
+    target: null,
     providerId: "openai",
     label: "내 키",
     tier: "personal",

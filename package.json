@@ -1,8 +1,8 @@
 {
   "name": "byok-router",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "BYOK personal API key / quota router — envelope-encrypted keys, adaptive hybrid routing, kill switch, SSRF guard (v1 MVP)",
+  "description": "BYOK personal API key / quota router — envelope-encrypted keys, adaptive hybrid routing, multi-tenant auth, team sharing, legal API marketplace (v0.2)",
   "scripts": {
     "dev": "next dev",
     "build": "next build",
@@ -14,6 +14,7 @@
   },
   "dependencies": {
     "clsx": "^2.1.1",
+    "firebase": "^11.10.0",
     "lucide-react": "^1.83.0",
     "next": "16.4.6",
     "react": "19.3.1",

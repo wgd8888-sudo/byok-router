@@ -78,8 +78,10 @@ export async function GET(): Promise<Response> {
       redirect: "blocked",
       maxBodyBytes: MAX_BODY_BYTES,
       maxSlots: MAX_SLOTS,
-      cooldown: "exponential 1s→5m, key error 15m",
+      cooldown: "exponential 1s→5m, key error 15m, retry-after 최대 6h",
       caps: "per-minute / per-day",
+      upstreamLimits:
+        "x-ratelimit-remaining-requests/tokens · retry-after · reset 파싱 → 잔여 0/임박 슬롯 선제 우회",
     },
   });
 }

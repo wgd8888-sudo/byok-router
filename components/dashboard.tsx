@@ -80,6 +80,7 @@ const AUDIT_LABEL: Record<string, string> = {
   "proxy.failed": "실패",
   "proxy.blocked": "차단",
   "proxy.ssrf_blocked": "SSRF 차단",
+  "proxy.ratelimit": "한도 신호",
 };
 
 export function Dashboard() {

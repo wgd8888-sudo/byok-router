@@ -152,7 +152,7 @@ export default function ArchitecturePage() {
               </div>
               <p className="text-xs leading-relaxed text-muted">
                 429·408·5xx 는 재시도 가능, 401·403 은 키 오류(15분), 그 외 4xx 는 즉시 종료. 재시도 가능 실패는
-                1s→2s→4s… 최대 5분 쿨다운을 겁니다.
+                1s→2s→4s… 최대 5분 쿨다운을 걸되, 응답 헤더의 retry-after·리셋 시각이 더 길면 그쪽을 따릅니다.
               </p>
             </Panel>
           </div>
@@ -242,7 +242,7 @@ export default function ArchitecturePage() {
             <Step
               index={3}
               title="헬스·쿨다운 우회"
-              body="429·5xx·키 오류가 나면 지수 백오프로 쿨다운을 걸고, 같은 요청 안에서 다음 후보로 즉시 폴백합니다(최대 4회)."
+              body="응답 헤더의 잔여 한도가 0 또는 임박이면 429를 맞기 전에 다음 후보로 미루고, 실패 시에는 retry-after·리셋 시각과 지수 백오프 중 긴 쪽만큼 쿨다운합니다(최대 4회 폴백)."
             />
             <Step
               index={4}
@@ -256,8 +256,9 @@ export default function ArchitecturePage() {
 for attempt of plan.candidates.slice(0, 4):
     key    = openSecret(slot.envelope, kek)     // 요청 직전에만
     res    = transport({ url, headers })        // redirect: "error"
-    if 2xx:        applySuccess(slot); return
-    if 429/5xx:    applyFailure(slot)  // 1s→2s→4s→…→5m
+    limits = parseRateLimitHeaders(res.headers) // 잔여 0·retry-after
+    if 2xx:        applySuccess(slot, limits); return
+    if 429/5xx:    applyFailure(slot, max(backoff, limits.wait))
     if 401/403:    applyFailure(slot)  // 15m, 다음 슬롯
     if 기타 4xx:    즉시 반환 (재시도 무의미)`}
             </pre>

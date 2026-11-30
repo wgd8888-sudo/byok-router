@@ -244,3 +244,181 @@ describe("proxy — kill switch, caps and guards", () => {
     expect(result.httpStatus).toBe(503);
   });
 });
+
+describe("proxy — upstream rate-limit headers", () => {
+  function headerTransport(headers: Record<string, string>, statuses: number[] = [200]): Transport {
+    const pending = [...statuses];
+    return async () => {
+      const status = pending.shift() ?? 200;
+      return {
+        status,
+        headers,
+        text:
+          status >= 200 && status < 300
+            ? JSON.stringify({ ok: true, _byok: { demo: true } })
+            : JSON.stringify({ error: { message: `upstream ${status}` } }),
+      };
+    };
+  }
+
+  it("honours retry-after on a 429 and records the limit signal", async () => {
+    const repository = await seedRepository();
+    await addSecondSlot(repository);
+    const transport = headerTransport(
+      {
+        "retry-after": "30",
+        "x-ratelimit-limit-requests": "60",
+        "x-ratelimit-remaining-requests": "0",
+        "x-ratelimit-reset-requests": "30s",
+      },
+      [429, 200],
+    );
+
+    const result = await runProxy({ providerId: "openai" }, makeDeps(repository, transport));
+
+    expect(result.ok).toBe(true);
+    expect(result.trace).toHaveLength(2);
+    expect(result.trace[0].status).toBe(429);
+    expect(result.trace[0].cooldownUntil).toBe(NOW + 30_000);
+    expect(result.trace[0].note).toContain("retry-after 30초 반영");
+
+    const fallen = await repository.get(result.trace[0].slotId);
+    expect(fallen?.cooldownUntil).toBe(NOW + 30_000);
+    expect(fallen?.limits?.remainingRequests).toBe(0);
+    expect(fallen?.limits?.resetAt).toBe(NOW + 30_000);
+
+    const events = listAudit().map((entry) => entry.event);
+    expect(events).toContain("proxy.ratelimit");
+    expectNoSecretLeak(result, [PRIMARY_KEY, SECOND_KEY]);
+  });
+
+  it("applies a preemptive cooldown when a 200 says nothing is left", async () => {
+    const repository = await seedRepository();
+    const transport = headerTransport({
+      "x-ratelimit-limit-requests": "60",
+      "x-ratelimit-remaining-requests": "0",
+      "x-ratelimit-reset-requests": "45s",
+    });
+
+    const result = await runProxy({ providerId: "openai" }, makeDeps(repository, transport));
+
+    expect(result.ok).toBe(true);
+    expect(result.trace[0].note).toContain("선제 쿨다운 45초");
+
+    const stored = await repository.get(result.slotId ?? "");
+    expect(stored?.cooldownUntil).toBe(NOW + 45_000);
+    expect(stored?.usedQuota).toBe(1);
+    expect(stored?.limits).toMatchObject({
+      observedAt: NOW,
+      remainingRequests: 0,
+      limitRequests: 60,
+      resetAt: NOW + 45_000,
+    });
+  });
+
+  it("keeps the slot healthy when headers show headroom", async () => {
+    const repository = await seedRepository();
+    const transport = headerTransport({
+      "x-ratelimit-limit-requests": "60",
+      "x-ratelimit-remaining-requests": "57",
+      "x-ratelimit-reset-requests": "12s",
+      "x-ratelimit-remaining-tokens": "17640",
+    });
+
+    const result = await runProxy({ providerId: "openai" }, makeDeps(repository, transport));
+    const stored = await repository.get(result.slotId ?? "");
+
+    expect(stored?.cooldownUntil).toBeNull();
+    expect(stored?.limits?.remainingRequests).toBe(57);
+    expect(stored?.limits?.remainingTokens).toBe(17_640);
+    expect(result.trace[0].note).not.toContain("쿨다운");
+  });
+
+  it("routes around a stored exhausted snapshot without waiting for a 429", async () => {
+    const repository = await seedRepository();
+    await addSecondSlot(repository);
+    const slots = await repository.list();
+    const first = slots[0];
+    const second = slots[1];
+    // 첫 슬롯의 잔여 비율을 더 높게 만들어, 선제 회피가 없으면 반드시 먼저 선택되게 한다.
+    await repository.update(second.id, { usedQuota: 90 });
+
+    const firstRun = await runProxy(
+      { providerId: "openai" },
+      makeDeps(
+        repository,
+        headerTransport({
+          "x-ratelimit-remaining-requests": "0",
+          "x-ratelimit-reset-requests": "40s",
+        }),
+      ),
+    );
+    expect(firstRun.slotId).toBe(first.id);
+
+    // 쿨다운만 지우고 한도 스냅샷은 남긴다 → 헤더 신호만으로 다음 키를 골라야 한다.
+    await repository.update(first.id, { cooldownUntil: null });
+
+    const secondRun = await runProxy(
+      { providerId: "openai" },
+      makeDeps(repository, headerTransport({}, [200])),
+    );
+    expect(secondRun.ok).toBe(true);
+    expect(secondRun.trace).toHaveLength(1);
+    expect(secondRun.slotId).toBe(second.id);
+    expect(secondRun.skipped?.[0]?.reasons).toContain("upstream-exhausted");
+  });
+
+  it("ignores broken headers instead of blocking the slot", async () => {
+    const repository = await seedRepository();
+    const transport = headerTransport({
+      "x-ratelimit-remaining-requests": "plenty",
+      "retry-after": "later",
+    });
+
+    const result = await runProxy({ providerId: "openai" }, makeDeps(repository, transport));
+    const stored = await repository.get(result.slotId ?? "");
+
+    expect(result.ok).toBe(true);
+    expect(stored?.cooldownUntil).toBeNull();
+    expect(stored?.limits).toBeNull();
+  });
+
+  it("does not overwrite a known snapshot with a response that has no headers", async () => {
+    const repository = await seedRepository();
+    await runProxy(
+      { providerId: "openai" },
+      makeDeps(repository, headerTransport({ "retry-after": "5" })),
+    );
+    const [slot] = await repository.list();
+    expect(slot.limits?.retryAfterMs).toBe(5_000);
+    expect(slot.limits?.remainingRequests).toBeNull();
+  });
+});
+
+describe("proxy — 429 reset header without remaining", () => {
+  it("waits for the reset window on a 429 that only sends reset headers", async () => {
+    const repository = await seedRepository();
+    const transport: Transport = async () => ({
+      status: 429,
+      headers: { "x-ratelimit-reset-requests": "12s" },
+      text: JSON.stringify({ error: { message: "slow down" } }),
+    });
+
+    const result = await runProxy({ providerId: "openai" }, makeDeps(repository, transport));
+    expect(result.ok).toBe(false);
+    expect(result.trace[0].cooldownUntil).toBe(NOW + 12_000);
+  });
+
+  it("keeps the exponential backoff for a 5xx that carries reset headers", async () => {
+    const repository = await seedRepository();
+    const transport: Transport = async () => ({
+      status: 500,
+      headers: { "x-ratelimit-reset-requests": "12s" },
+      text: JSON.stringify({ error: { message: "boom" } }),
+    });
+
+    const result = await runProxy({ providerId: "openai" }, makeDeps(repository, transport));
+    expect(result.ok).toBe(false);
+    expect(result.trace[0].cooldownUntil).toBe(NOW + 1_000);
+  });
+});

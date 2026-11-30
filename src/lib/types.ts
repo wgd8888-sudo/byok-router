@@ -52,6 +52,31 @@ export interface UsageCounter {
   dayCalls: number;
 }
 
+/**
+ * 업스트림 응답 헤더에서 읽은 잔여 한도 스냅샷.
+ *
+ * 값은 전부 숫자·시각만이며 키 원문이나 provider 응답 본문은 담지 않는다.
+ * 헤더가 없는 provider 는 `null` 로 남는다.
+ */
+export interface UpstreamLimits {
+  /** 관찰 시각(ms epoch). */
+  observedAt: number;
+  /** 남은 요청 수. 헤더가 없으면 null. */
+  remainingRequests: number | null;
+  /** 요청 한도(창 크기). */
+  limitRequests: number | null;
+  /** 남은 토큰 수. */
+  remainingTokens: number | null;
+  /** 토큰 한도. */
+  limitTokens: number | null;
+  /** retry-after 로 안내된 대기 시간(ms). */
+  retryAfterMs: number | null;
+  /** 요청 한도가 리셋되는 시각(ms epoch). 알 수 없으면 null. */
+  resetAt: number | null;
+  /** 토큰 한도가 리셋되는 시각(ms epoch). */
+  tokenResetAt: number | null;
+}
+
 /** 클라이언트로 내보내도 되는 슬롯 상태(키 원문·암호문·지문 제외). */
 export interface SlotState {
   id: string;
@@ -71,6 +96,8 @@ export interface SlotState {
   lastStatus: number | null;
   lastUsedAt: string | null;
   createdAt: string;
+  /** 마지막 업스트림 응답 헤더의 잔여 한도. 없으면 null. */
+  limits: UpstreamLimits | null;
 }
 
 /** 저장소에만 존재하는 레코드. `envelope` 는 절대 API 응답에 싣지 않는다. */
@@ -97,7 +124,8 @@ export type AuditEvent =
   | "proxy.success"
   | "proxy.failed"
   | "proxy.blocked"
-  | "proxy.ssrf_blocked";
+  | "proxy.ssrf_blocked"
+  | "proxy.ratelimit";
 
 export interface AuditEntry {
   seq: number;

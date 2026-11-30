@@ -1,6 +1,6 @@
 "use client";
 
-import { Clock, Power, RotateCcw, Trash2, Zap } from "lucide-react";
+import { Clock, Gauge, Power, RotateCcw, Trash2, Zap } from "lucide-react";
 import {
   HEALTH_META,
   formatDuration,
@@ -10,6 +10,7 @@ import {
   providerName,
   providerTone,
 } from "@/components/provider-ui";
+import { describeLimits } from "@/src/lib/rate-limits";
 import type { PublicSlot } from "@/src/lib/types";
 
 interface SlotCardProps {
@@ -27,6 +28,7 @@ export function SlotCard({ slot, now, busy, onToggle, onResetCooldown, onDelete 
   const percent = Math.max(0, Math.min(100, slot.remainingRatio * 100));
   const low = percent <= 20;
   const cooldownLeft = slot.cooldownUntil ? Math.max(0, slot.cooldownUntil - now) : 0;
+  const limitSummary = describeLimits(slot.limits, now);
 
   return (
     <article
@@ -87,6 +89,15 @@ export function SlotCard({ slot, now, busy, onToggle, onResetCooldown, onDelete 
           </span>
         </div>
       </div>
+
+      {limitSummary ? (
+        <div className="flex items-center justify-between gap-2 rounded-lg border border-line bg-panel-2/60 px-3 py-2 text-[10px] text-muted">
+          <span className="inline-flex shrink-0 items-center gap-1.5">
+            <Gauge className="h-3 w-3" /> 업스트림 헤더
+          </span>
+          <span className="mono truncate text-right">{limitSummary}</span>
+        </div>
+      ) : null}
 
       {cooldownLeft > 0 ? (
         <div className="flex items-center justify-between rounded-lg border border-warn/30 bg-warn-soft px-3 py-2 text-[11px] text-warn">

@@ -54,6 +54,7 @@ function sampleRecord(id = "slot_abc"): SlotRecord {
     lastStatus: null,
     lastUsedAt: null,
     createdAt: "2026-11-30T00:00:00.000Z",
+    limits: null,
     envelope: {
       v: 1,
       kekId: "kek",

@@ -50,7 +50,7 @@ export async function proxyWithRuntime(input: ProxyRequestInput): Promise<ProxyR
     kek: runtime.kek,
     demo,
     transport: demo
-      ? createDemoTransport({ failures: input.simulate?.failures })
+      ? createDemoTransport({ failures: input.simulate?.failures, rateLimitHeaders: true })
       : fetchTransport,
     random: Math.random,
   };

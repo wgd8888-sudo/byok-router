@@ -18,6 +18,7 @@ import {
   type MasterKey,
 } from "./crypto";
 import { getProvider, type ProviderDef } from "./providers";
+import { limitVerdict, parseRateLimitHeaders, retryWaitMs, type LimitVerdict } from "./rate-limits";
 import type { SlotRepository } from "./repository";
 import {
   AUTH_FAILURE_COOLDOWN_MS,
@@ -43,6 +44,7 @@ import type {
   SimulatedFailure,
   SlotRecord,
   SlotState,
+  UpstreamLimits,
 } from "./types";
 import { MAX_BODY_BYTES } from "./validation";
 
@@ -213,14 +215,24 @@ export async function runProxy(input: ProxyRequestInput, deps: ProxyDeps): Promi
     const latencyMs = now() - attemptStarted;
     rawKey = ""; // 원문 참조 즉시 폐기
 
+    // 응답 헤더의 잔여 한도 신호. 없으면 null 로 두고 기존 상태를 유지한다.
+    const limits = parseRateLimitHeaders(response.headers, now());
+    const verdict = limitVerdict(limits, now());
+    // 429 는 "지금은 못 쓴다"는 뜻이므로 리셋 시각까지 기다린다. 그 외 오류는 retry-after 만 따른다.
+    const upstreamWait =
+      response.status === 429 ? retryWaitMs(limits, now()) : (limits?.retryAfterMs ?? 0);
+
     if (response.status >= 200 && response.status < 300) {
       const succeeded = applySuccess(attemptedSlot, now(), response.status);
+      // 성공 응답이 "잔여 0 · N초 후 리셋"을 알려오면 다음 요청은 그 슬롯을 선제적으로 건너뛴다.
+      const preemptiveUntil = verdict.exhausted ? verdict.cooldownUntil : null;
       await deps.repository.update(current.id, {
         usedQuota: succeeded.usedQuota,
         consecutiveFailures: 0,
-        cooldownUntil: null,
+        cooldownUntil: preemptiveUntil,
         lastStatus: succeeded.lastStatus,
         lastUsedAt: succeeded.lastUsedAt,
+        limits: limits ?? current.limits,
       });
       record({
         event: "proxy.success",
@@ -232,6 +244,18 @@ export async function runProxy(input: ProxyRequestInput, deps: ProxyDeps): Promi
         bodyBytes,
         note: `시도 ${attempt} · ${chosen.tier === "personal" ? "개인" : "풀"}`,
       });
+      if (verdict.exhausted && preemptiveUntil) {
+        record({
+          event: "proxy.ratelimit",
+          slotId: current.id,
+          providerId: provider.id,
+          status: response.status,
+          note: `잔여 0(성공 응답) · 선제 쿨다운 ${Math.max(
+            1,
+            Math.round((preemptiveUntil - now()) / 1_000),
+          )}초`,
+        });
+      }
       trace.push({
         attempt,
         slotId: current.id,
@@ -239,7 +263,7 @@ export async function runProxy(input: ProxyRequestInput, deps: ProxyDeps): Promi
         tier: current.tier,
         status: response.status,
         latencyMs,
-        note: `${chosen.reason} · 성공`,
+        note: `${chosen.reason} · 성공${limitNote(limits, verdict, now())}`,
       });
       return {
         ok: true,
@@ -256,12 +280,31 @@ export async function runProxy(input: ProxyRequestInput, deps: ProxyDeps): Promi
     }
 
     const failureClass = classifyFailure(response.status);
-    const failed = applyFailure(attemptedSlot, response.status, now(), { random });
+    // retry-after/리셋 시각이 지수 백오프보다 길면 그쪽을 따른다(429 직후 재호출은 또 429).
+    const failed = applyFailure(attemptedSlot, response.status, now(), {
+      random,
+      upstreamWaitMs: upstreamWait,
+    });
     await deps.repository.update(current.id, {
       consecutiveFailures: failed.consecutiveFailures,
       cooldownUntil: failed.cooldownUntil,
       lastStatus: failed.lastStatus,
+      limits: limits ?? current.limits,
     });
+
+    if (limits && (verdict.exhausted || (failureClass === "retryable" && upstreamWait > 0))) {
+      record({
+        event: "proxy.ratelimit",
+        slotId: current.id,
+        providerId: provider.id,
+        status: response.status,
+        note:
+          `${verdict.exhausted ? "잔여 0" : "재시도 대기"} · ` +
+          `${Math.round(upstreamWait / 1_000)}초 · 쿨다운 ${Math.round(
+            ((failed.cooldownUntil ?? now()) - now()) / 1_000,
+          )}초`,
+      });
+    }
 
     const upstreamMessage = redactSecrets(extractErrorMessage(response.text), []);
     record({
@@ -285,7 +328,7 @@ export async function runProxy(input: ProxyRequestInput, deps: ProxyDeps): Promi
           ? `${chosen.reason} · ${response.status} 키 오류 → 15분 쿨다운`
           : `${chosen.reason} · ${response.status} → 쿨다운 ${Math.round(
               ((failed.cooldownUntil ?? now()) - now()) / 1000,
-            )}초`,
+            )}초${upstreamWaitNote(upstreamWait)}`,
     });
     lastFailure = { status: response.status, message: upstreamMessage };
 
@@ -361,6 +404,27 @@ export function buildDefaultBody(provider: ProviderDef, input: ProxyRequestInput
     temperature: 0.7,
     messages: [{ role: "user", content: prompt }],
   };
+}
+
+/** 성공 트레이스에 붙이는 잔여 한도 문구. 헤더가 없으면 빈 문자열. */
+function limitNote(limits: UpstreamLimits | null, verdict: LimitVerdict, now: number): string {
+  if (!limits) return "";
+  if (verdict.exhausted && verdict.cooldownUntil) {
+    const waitSeconds = Math.max(1, Math.round((verdict.cooldownUntil - now) / 1_000));
+    return ` · 업스트림 잔여 0 → 선제 쿨다운 ${waitSeconds}초`;
+  }
+  if (verdict.nearLimit) {
+    return verdict.remainingRequests !== null
+      ? ` · 업스트림 잔여 ${verdict.remainingRequests}회 임박`
+      : " · 업스트림 잔여 임박";
+  }
+  return "";
+}
+
+/** 실패 트레이스에 retry-after 반영 사실을 남긴다. */
+function upstreamWaitNote(waitMs: number): string {
+  if (waitMs < 1_000) return "";
+  return ` (retry-after ${Math.round(waitMs / 1_000)}초 반영)`;
 }
 
 function parseUpstreamBody(text: string): unknown {

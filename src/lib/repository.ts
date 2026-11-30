@@ -24,7 +24,21 @@ export interface NewSlotInput {
 }
 
 export type SlotPatch = Partial<
-  Pick<SlotRecord, "label" | "enabled" | "monthlyQuota" | "weight" | "caps" | "cooldownUntil" | "consecutiveFailures" | "usedQuota" | "usage" | "lastStatus" | "lastUsedAt">
+  Pick<
+    SlotRecord,
+    | "label"
+    | "enabled"
+    | "monthlyQuota"
+    | "weight"
+    | "caps"
+    | "cooldownUntil"
+    | "consecutiveFailures"
+    | "usedQuota"
+    | "usage"
+    | "lastStatus"
+    | "lastUsedAt"
+    | "limits"
+  >
 >;
 
 export interface SlotRepository {
@@ -98,6 +112,7 @@ export class InMemorySlotRepository implements SlotRepository {
       lastUsedAt: null,
       createdAt: new Date(now).toISOString(),
       envelope,
+      limits: null,
     };
     this.records.set(id, record);
     return record;
@@ -193,6 +208,20 @@ export class InMemorySlotRepository implements SlotRepository {
         lastUsedAt: null,
         createdAt,
         envelope: sealSecret(seed.apiKey, this.kek),
+        // 데모 시드 하나에 "잔여 1회 · 곧 리셋" 헤더 스냅샷을 넣어 선제 우회를 보여 준다.
+        limits:
+          seed.providerId === "groq"
+            ? {
+                observedAt: now,
+                remainingRequests: 1,
+                limitRequests: 60,
+                remainingTokens: 18_000,
+                limitTokens: 20_000,
+                retryAfterMs: null,
+                resetAt: now + 28_000,
+                tokenResetAt: null,
+              }
+            : null,
       });
     });
   }

@@ -4,6 +4,7 @@ import {
   COOLDOWN_MAX_MS,
   applyFailure,
   applySuccess,
+  blockReasonLabel,
   classifyFailure,
   computeCooldownMs,
   evaluateSlot,
@@ -11,6 +12,7 @@ import {
   remainingRatio,
   resetCooldown,
 } from "@/src/lib/router-engine";
+import { MAX_RATE_LIMIT_WAIT_MS } from "@/src/lib/rate-limits";
 import type { SlotState } from "@/src/lib/types";
 
 const NOW = Date.UTC(2026, 10, 30, 3, 0, 0);
@@ -33,6 +35,7 @@ function makeSlot(overrides: Partial<SlotState> & { id: string }): SlotState {
     lastStatus: null,
     lastUsedAt: null,
     createdAt: new Date(NOW - 1000).toISOString(),
+    limits: null,
     ...overrides,
   };
 }
@@ -204,5 +207,107 @@ describe("cooldown and failover", () => {
     expect(success.cooldownUntil).toBeNull();
     expect(success.lastUsedAt).toBe(new Date(NOW).toISOString());
     expect(resetCooldown(slot).cooldownUntil).toBeNull();
+  });
+});
+
+describe("upstream rate-limit headers", () => {
+  const exhausted = {
+    observedAt: NOW,
+    remainingRequests: 0,
+    limitRequests: 60,
+    remainingTokens: null,
+    limitTokens: null,
+    retryAfterMs: null,
+    resetAt: NOW + 30_000,
+    tokenResetAt: null,
+  };
+
+  it("blocks a slot whose response headers report zero remaining until reset", () => {
+    const evaluation = evaluateSlot(makeSlot({ id: "a", limits: exhausted }), NOW);
+    expect(evaluation.eligible).toBe(false);
+    expect(evaluation.blockedReasons).toContain("upstream-exhausted");
+    expect(evaluation.health).toBe("exhausted");
+    expect(evaluation.cooldownRemainingMs).toBe(30_000);
+  });
+
+  it("uses the slot again after the reported reset time passes", () => {
+    const evaluation = evaluateSlot(makeSlot({ id: "a", limits: exhausted }), NOW + 30_001);
+    expect(evaluation.eligible).toBe(true);
+    expect(evaluation.health).toBe("healthy");
+    expect(evaluation.cooldownRemainingMs).toBe(0);
+  });
+
+  it("excludes exhausted slots from the plan with a reason", () => {
+    const plan = planRoute(
+      [makeSlot({ id: "dry", limits: exhausted }), makeSlot({ id: "wet", usedQuota: 800 })],
+      { now: NOW },
+    );
+    expect(plan.chosen?.slot.id).toBe("wet");
+    expect(plan.skipped).toEqual([
+      expect.objectContaining({ slotId: "dry", reasons: ["upstream-exhausted"] }),
+    ]);
+  });
+
+  it("routes around a near-limit slot even when its remaining ratio is higher", () => {
+    const near = makeSlot({
+      id: "near",
+      usedQuota: 0,
+      limits: {
+        ...exhausted,
+        remainingRequests: 1,
+        resetAt: NOW + 40_000,
+      },
+    });
+    const roomy = makeSlot({ id: "roomy", usedQuota: 300 });
+    const plan = planRoute([near, roomy], { now: NOW });
+    expect(plan.candidates.map((candidate) => candidate.slot.id)).toEqual(["roomy", "near"]);
+    expect(plan.chosen?.slot.id).toBe("roomy");
+    expect(plan.candidates[1].reason).toContain("잔여 1회 임박");
+  });
+
+  it("still prefers any personal slot over a pool slot", () => {
+    const near = makeSlot({
+      id: "near",
+      limits: { ...exhausted, remainingRequests: 1, resetAt: NOW + 40_000 },
+    });
+    const pool = makeSlot({ id: "pool", tier: "pool", weight: 9 });
+    expect(planRoute([near, pool], { now: NOW }).chosen?.slot.id).toBe("near");
+  });
+
+  it("does not flag a slot whose snapshot has no limits at all", () => {
+    expect(evaluateSlot(makeSlot({ id: "a" }), NOW).blockedReasons).toEqual([]);
+  });
+
+  it("shows a readable label for the new reason", () => {
+    expect(blockReasonLabel("upstream-exhausted")).toBe("업스트림 잔여 0");
+  });
+});
+
+describe("retry-after aware cooldowns", () => {
+  const wait = (ms: number) => ({ jitterRatio: 0, upstreamWaitMs: ms });
+
+  it("waits at least as long as retry-after asks", () => {
+    const failed = applyFailure(makeSlot({ id: "a" }), 429, NOW, wait(30_000));
+    expect(failed.cooldownUntil).toBe(NOW + 30_000);
+  });
+
+  it("keeps the exponential backoff when it is longer", () => {
+    const failed = applyFailure(makeSlot({ id: "a", consecutiveFailures: 3 }), 429, NOW, wait(500));
+    expect(failed.cooldownUntil).toBe(NOW + 8_000);
+  });
+
+  it("ignores negative or unknown waits", () => {
+    expect(applyFailure(makeSlot({ id: "a" }), 429, NOW, wait(-5_000)).cooldownUntil).toBe(NOW + 1_000);
+    expect(applyFailure(makeSlot({ id: "a" }), 429, NOW, wait(Number.NaN)).cooldownUntil).toBe(NOW + 1_000);
+  });
+
+  it("caps absurd retry-after values", () => {
+    const failed = applyFailure(makeSlot({ id: "a" }), 429, NOW, wait(999 * 24 * 3_600_000));
+    expect(failed.cooldownUntil).toBe(NOW + MAX_RATE_LIMIT_WAIT_MS);
+  });
+
+  it("keeps the fixed key-error cooldown regardless of retry-after", () => {
+    const failed = applyFailure(makeSlot({ id: "a" }), 401, NOW, wait(3_600_000));
+    expect(failed.cooldownUntil).toBe(NOW + AUTH_FAILURE_COOLDOWN_MS);
   });
 });

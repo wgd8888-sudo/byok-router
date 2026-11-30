@@ -243,6 +243,7 @@ export class FirestoreSlotRepository implements SlotRepository {
       lastUsedAt: null,
       createdAt: new Date(now).toISOString(),
       envelope,
+      limits: null,
     };
 
     // 문서 ID 는 서버가 정하고(추측 불가), 본문에는 봉투만 저장한다.

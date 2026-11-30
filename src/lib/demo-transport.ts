@@ -15,6 +15,12 @@ export interface DemoTransportOptions {
   latencyMs?: number;
   /** 모델명을 응답에 반영하기 위해 요청 본문을 파싱한다. */
   now?: () => number;
+  /**
+   * 업스트림 레이트리밋 헤더(`x-ratelimit-*`, `retry-after`)를 흉내 낸다.
+   * 테스트는 기본값(꺼짐)을 쓰고, 사용자가 보는 데모 런타임에서만 켜서
+   * 헤더 기반 선제 회피를 보여 준다.
+   */
+  rateLimitHeaders?: boolean;
 }
 
 function parseJson(text: string | undefined): Record<string, unknown> {
@@ -27,12 +33,20 @@ function parseJson(text: string | undefined): Record<string, unknown> {
   }
 }
 
-function errorResponse(status: number): TransportResponse {
+function errorResponse(status: number, rateLimitHeaders = false): TransportResponse {
   const type =
     status === 429 ? "rate_limit_error" : status === 401 ? "authentication_error" : "server_error";
+  const headers: Record<string, string> = { "content-type": "application/json", "x-byok-demo": "1" };
+  if (status === 429 && rateLimitHeaders) {
+    // 실제 provider 처럼 "지금은 0, 20초 뒤 리셋"을 알려준다.
+    headers["retry-after"] = "20";
+    headers["x-ratelimit-limit-requests"] = "60";
+    headers["x-ratelimit-remaining-requests"] = "0";
+    headers["x-ratelimit-reset-requests"] = "20s";
+  }
   return {
     status,
-    headers: { "content-type": "application/json", "x-byok-demo": "1" },
+    headers,
     text: JSON.stringify({
       error: {
         type,
@@ -47,15 +61,32 @@ function errorResponse(status: number): TransportResponse {
   };
 }
 
+function successHeaders(rateLimitHeaders = false): Record<string, string> {
+  const headers: Record<string, string> = { "content-type": "application/json", "x-byok-demo": "1" };
+  if (!rateLimitHeaders) return headers;
+  return {
+    ...headers,
+    "x-ratelimit-limit-requests": "60",
+    "x-ratelimit-remaining-requests": "57",
+    "x-ratelimit-reset-requests": "12s",
+    "x-ratelimit-limit-tokens": "20000",
+    "x-ratelimit-remaining-tokens": "17640",
+    "x-ratelimit-reset-tokens": "12s",
+  };
+}
+
 export function createDemoTransport(options: DemoTransportOptions = {}): Transport {
   const queue: SimulatedFailure[] = [...(options.failures ?? [])];
   const latency = options.latencyMs ?? 40;
+  const rateLimitHeaders = options.rateLimitHeaders === true;
 
   return async (request) => {
     if (latency > 0) await new Promise((resolve) => setTimeout(resolve, latency));
 
     const injected = queue.shift();
-    if (injected) return errorResponse(injected);
+    if (injected) return errorResponse(injected, rateLimitHeaders);
+
+    const okHeaders = successHeaders(rateLimitHeaders);
 
     const requestBody = parseJson(request.body);
     const host = new URL(request.url).hostname;
@@ -68,7 +99,7 @@ export function createDemoTransport(options: DemoTransportOptions = {}): Transpo
     if (host === "api.anthropic.com") {
       return {
         status: 200,
-        headers: { "content-type": "application/json", "x-byok-demo": "1" },
+        headers: okHeaders,
         text: JSON.stringify({
           id: "msg_demo_byok",
           type: "message",
@@ -84,7 +115,7 @@ export function createDemoTransport(options: DemoTransportOptions = {}): Transpo
     if (host === "generativelanguage.googleapis.com") {
       return {
         status: 200,
-        headers: { "content-type": "application/json", "x-byok-demo": "1" },
+        headers: okHeaders,
         text: JSON.stringify({
           candidates: [
             {
@@ -101,14 +132,14 @@ export function createDemoTransport(options: DemoTransportOptions = {}): Transpo
     if (host === "kapi.kakao.com") {
       return {
         status: 200,
-        headers: { "content-type": "application/json", "x-byok-demo": "1" },
+        headers: okHeaders,
         text: JSON.stringify({ result_code: 0, _byok: { demo: true, upstream: "kakao" } }),
       };
     }
 
     return {
       status: 200,
-      headers: { "content-type": "application/json", "x-byok-demo": "1" },
+      headers: okHeaders,
       text: JSON.stringify({
         id: "chatcmpl_demo_byok",
         object: "chat.completion",

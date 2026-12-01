@@ -20,6 +20,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import type { FormEvent } from "react";
 import { firebaseSignOutClient } from "@/src/lib/firebase-client";
 import { CATEGORY_META, CATEGORY_ORDER, PROVIDER_LIST, getProvider } from "@/src/lib/providers";
+import { resolveShareSlotIds, summarizeShareScope, toggleSelected, type ShareScopeMode } from "@/src/lib/share-scope";
 import type { ApiCategory, AuthMode, PublicSlot } from "@/src/lib/types";
 
 interface SessionPayload {
@@ -81,6 +82,8 @@ export function SimpleDashboard() {
   const [inviteLabel, setInviteLabel] = useState("팀 공유");
   const [inviteCalls, setInviteCalls] = useState("50");
   const [inviteDays, setInviteDays] = useState("7");
+  const [shareScope, setShareScope] = useState<ShareScopeMode>("all");
+  const [selectedSlotIds, setSelectedSlotIds] = useState<string[]>([]);
   const [invites, setInvites] = useState<InviteRow[]>([]);
   const [createdCode, setCreatedCode] = useState<string | null>(null);
   const [shareBusy, setShareBusy] = useState(false);
@@ -206,12 +209,21 @@ export function SimpleDashboard() {
     setShareBusy(true);
     setCreatedCode(null);
     try {
+      const slotIds = resolveShareSlotIds(
+        shareScope,
+        selectedSlotIds,
+        slots.map((slot) => slot.id),
+      );
+      if (!slotIds) {
+        setError("공유할 키를 하나 이상 고르세요.");
+        return;
+      }
       const response = await fetch("/api/share/invites", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           label: inviteLabel,
-          slotIds: "all",
+          slotIds,
           categories: [],
           perDayCalls: Number(inviteCalls),
           ttlDays: Number(inviteDays),
@@ -516,6 +528,61 @@ export function SimpleDashboard() {
             </p>
             <form className="mt-3 space-y-2" onSubmit={createInvite}>
               <input className={inputClass} onChange={(event) => setInviteLabel(event.target.value)} value={inviteLabel} />
+
+              <div className="rounded-xl border border-line bg-panel-2 p-2.5">
+                <p className="text-[10px] font-semibold text-muted">공유할 키</p>
+                <div className="mt-1.5 flex gap-1.5">
+                  {([
+                    { key: "all" as const, text: "모든 키" },
+                    { key: "selected" as const, text: "키 선택" },
+                  ]).map((option) => (
+                    <button
+                      className={`flex-1 rounded-lg border px-2 py-1.5 text-[11px] font-medium transition ${
+                        shareScope === option.key
+                          ? "border-accent/40 bg-accent-soft text-accent"
+                          : "border-line bg-panel text-muted hover:text-ink"
+                      }`}
+                      key={option.key}
+                      onClick={() => {
+                        setShareScope(option.key);
+                        if (option.key === "selected" && selectedSlotIds.length === 0) {
+                          setSelectedSlotIds(slots.map((slot) => slot.id));
+                        }
+                      }}
+                      type="button"
+                    >
+                      {option.text}
+                    </button>
+                  ))}
+                </div>
+                {shareScope === "selected" ? (
+                  slots.length === 0 ? (
+                    <p className="mt-2 text-[10px] text-muted">먼저 키를 등록하면 골라서 공유할 수 있습니다.</p>
+                  ) : (
+                    <ul className="mt-2 space-y-1">
+                      {slots.map((slot) => (
+                        <li key={slot.id}>
+                          <label className="flex cursor-pointer items-center gap-2 rounded-lg px-1.5 py-1 text-[11px] hover:bg-panel">
+                            <input
+                              checked={selectedSlotIds.includes(slot.id)}
+                              className="h-3.5 w-3.5 accent-emerald-500"
+                              onChange={(event) =>
+                                setSelectedSlotIds((current) => toggleSelected(current, slot.id, event.target.checked))
+                              }
+                              type="checkbox"
+                            />
+                            <span className="truncate">{slot.label}</span>
+                            <span className="mono ml-auto shrink-0 text-[10px] text-muted">{slot.maskedKey}</span>
+                          </label>
+                        </li>
+                      ))}
+                    </ul>
+                  )
+                ) : (
+                  <p className="mt-2 text-[10px] text-muted">새로 추가하는 키까지 포함해 내 키 전부를 엽니다.</p>
+                )}
+              </div>
+
               <div className="grid grid-cols-2 gap-2">
                 <label className="text-[10px] text-muted">
                   일일 호출
@@ -528,7 +595,7 @@ export function SimpleDashboard() {
               </div>
               <button
                 className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-line bg-panel-2 px-3 py-2 text-xs font-semibold text-ink disabled:opacity-60"
-                disabled={shareBusy}
+                disabled={shareBusy || (shareScope === "selected" && selectedSlotIds.length === 0)}
                 type="submit"
               >
                 {shareBusy ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Share2 className="h-3.5 w-3.5" />}
@@ -560,7 +627,7 @@ export function SimpleDashboard() {
                     <div className="min-w-0">
                       <p className="truncate text-[11px] font-medium">{invite.label}</p>
                       <p className="mono text-[10px] text-muted">
-                        하루 {invite.perDayCalls}회 · ~{invite.expiresAt.slice(0, 10)}
+                        하루 {invite.perDayCalls}회 · {summarizeShareScope(invite.slotIds)} · ~{invite.expiresAt.slice(0, 10)}
                       </p>
                     </div>
                     {invite.active ? (

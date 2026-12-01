@@ -77,21 +77,24 @@ describe("user session", () => {
 });
 
 describe("principal resolution", () => {
+  // 쿠키 만료는 실제 시각(Date.now)으로 검증되므로 발급도 현재 시각 기준으로 한다.
+  const fresh = () => Date.now();
+
   it("관리자 세션이 있으면 admin 이다", () => {
-    const admin = issueSession(ENV, NOW);
+    const admin = issueSession(ENV, fresh());
     const principal = resolvePrincipal(request([[SESSION_COOKIE, encodeURIComponent(admin.token)]]), ENV);
     expect(principal).toMatchObject({ kind: "admin", ownerId: "admin" });
   });
 
   it("회원 세션이 있으면 그 uid 의 ownerId 를 쓴다", () => {
-    const user = issueUserSession("uid-xyz", "a@b.c", ENV, NOW);
+    const user = issueUserSession("uid-xyz", "a@b.c", ENV, fresh());
     const principal = resolvePrincipal(request([[USER_SESSION_COOKIE, encodeURIComponent(user.token)]]), ENV);
     expect(principal).toMatchObject({ kind: "user", ownerId: "u_uid-xyz", uid: "uid-xyz", email: "a@b.c" });
   });
 
   it("둘 다 있으면 관리자를 우선한다", () => {
-    const admin = issueSession(ENV, NOW);
-    const user = issueUserSession("uid-xyz", null, ENV, NOW);
+    const admin = issueSession(ENV, fresh());
+    const user = issueUserSession("uid-xyz", null, ENV, fresh());
     const principal = resolvePrincipal(
       request([
         [SESSION_COOKIE, encodeURIComponent(admin.token)],

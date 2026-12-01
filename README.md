@@ -24,10 +24,10 @@
 | 회원 인증 | `src/lib/firebase-id-token.ts` — Firebase ID 토큰을 **공개 x509 인증서로 RS256 검증**(외부 SDK·유료 검증 서비스 없음). `POST /api/auth/firebase` 가 HttpOnly 세션으로 교환 |
 | 멀티테넌시 | 슬롯 저장소가 `ownerId` 로 스코프 — 사용자는 Firestore `users/{uid}/slots`, 관리자는 기존 `slots` |
 | 범용 API | `src/lib/providers.ts` 5개 범주(AI·지도·공공데이터·검색·커스텀) + `src/lib/ssrf-guard.ts` 의 `assertCustomBaseUrl`/`buildCustomUrl` — https·공인 호스트·경로 규칙 |
-| 공유 | `src/lib/sharing.ts` — 초대 코드(sha256 해시 저장, 원문 미보관), 일일 한도·만료일·허용 범주, 폐기, `POST /api/v1/share/{code}` |
+| 공유 | `src/lib/sharing.ts` — 초대 코드(sha256 해시 저장, 원문 미보관), 일일 한도·만료일·허용 범주·슬롯 단위 범위, 폐기, `POST /api/v1/share/{code}` |
 | 마켓 | `src/lib/market.ts` — 본인 소유 API 등록(호출당 크레딧·일일 무료), 사용량·예상 수익, 후원/어필리에이트 링크 슬롯 |
 | UI | `/` 랜딩(빠른 시작 3단계) · `/login`(이메일·Google·관리자) · `/dashboard` 쉬운 대시보드 · `/console` 고급 콘솔 · `/market` · `/join/[code]` |
-| 저장소 | 기본 인메모리, `FirestoreSlotRepository`(REST) — 자격증명 넣으면 자동 전환, 서비스 계정 JWT→OAuth 토큰 자동 갱신 |
+| 저장소 | 기본 인메모리, `FirestoreSlotRepository`(REST) — 자격증명 넣으면 자동 전환, 서비스 계정 JWT→OAuth 토큰 자동 갱신. `src/lib/doc-store.ts` 의 공유·마켓 카운터는 `atomicIncrement`(Firestore `commit` + `increment` 변환 + `updateTime` 낙관적 잠금)로 동시 호출에도 유실되지 않습니다 |
 
 ## 빠른 시작
 
@@ -148,7 +148,7 @@ curl -b cookies.txt localhost:3000/api/market/listings/mine
 - **감사**: `sha256(prevHash + fields)` 체인. 본문은 해시·길이만.
 - **회원 세션**: Firebase ID 토큰을 Google 공개 인증서로 RS256 검증(aud=projectId, iss=securetoken, exp 확인)한 뒤 HMAC 서명 쿠키로 uid 만 담습니다. 토큰 원문은 저장하지 않습니다.
 - **테넌트 격리**: 모든 슬롯 조회·수정·프록시는 요청 주체의 `ownerId` 로 스코프됩니다. 남의 슬롯 ID 로는 404 입니다.
-- **공유 경계**: 초대 코드 원문은 저장하지 않고(sha256), 호출 시 코드 상태·등록 여부·카테고리·일일 한도를 모두 확인합니다.
+- **공유 경계**: 초대 코드 원문은 저장하지 않고(sha256), 호출 시 코드 상태·등록 여부·카테고리·일일 한도를 모두 확인합니다. 화면에서 특정 키만 골라 공유할 수 있고, 그 목록 밖의 슬롯은 라우터가 고르지 않습니다.
 - **마켓 경계**: 본인 소유 엔드포인트만 등록(https·공인 호스트), 호출은 리다이렉트 금지·15초 제한, 결제 정보 수집 없음.
 - **관리자 세션**: `BYOK_ADMIN_PASSWORD` 로 잠그고, 세션은 HMAC-SHA256 서명 토큰을 HttpOnly·SameSite=Lax·Secure 쿠키로만 내려보냅니다. 비밀번호·서명 비교는 `timingSafeEqual`, 로그인 실패는 5분에 8회로 제한. `BYOK_ADMIN_PASSWORD` 가 없으면 대시보드에 "인증 미설정(로컬 데모 모드)" 경고가 상시 표시됩니다.
 
@@ -184,7 +184,9 @@ npm run verify
 - `firebase-id-token.test.ts` — RS256 서명·issuer·audience·만료·kid 회전·인증서 캐시, 공개 설정 우선순위
 - `session-user.test.ts` — 회원 세션 발급·변조·만료, 주체 판별(관리자 우선·데모 통과), 401 가드
 - `endpoints.test.ts` — 카테고리·프리셋, 커스텀 baseUrl/경로 검증, 인증 헤더 조립
-- `sharing.test.ts` — 코드 해시 저장, 등록·만료·폐기, 일일 한도, 카테고리 범위
-- `market.test.ts` — 목록 검증·소유권, 무료 한도/크레딧 집계, 지표, 키 봉인
+- `sharing.test.ts` — 코드 해시 저장, 등록·만료·폐기, 일일 한도, 카테고리 범위, 동시 호출 시 한도 정확성
+- `market.test.ts` — 목록 검증·소유권, 무료 한도/크레딧 집계, 지표, 키 봉인, 동시 호출 카운터
+- `doc-store.test.ts` — 메모리/Firestore 원자적 카운터(commit `increment` 변환·`updateTime` 잠금·재시도)
+- `share-scope.test.ts` — 공유 슬롯 선택 규칙(모든 키/선택, 남의 슬롯 제외, 빈 선택)
 - `tenant-api.test.ts` — 두 사용자 간 슬롯 격리, 교차 삭제 404, 관리자/사용자 분리, Firebase 로그인 라우트
 - `share-market-api.test.ts` — 초대 생성·등록·공유 호출·한도 429·폐기 410, 마켓 등록·목록·지표

@@ -10,7 +10,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { sealSecret, openSecret, type MasterKey } from "./crypto";
 import { assertCustomBaseUrl } from "./ssrf-guard";
 import type { ApiCategory, CustomTarget } from "./types";
-import { getDocStore, type DocStore } from "./doc-store";
+import { getDocStore, type AtomicDecision, type DocStore } from "./doc-store";
 
 export const MARKET_LISTINGS = "marketListings";
 export const MARKET_USAGE = "marketUsage";
@@ -299,23 +299,46 @@ export async function recordMarketCall(
 ): Promise<MarketUsageResult> {
   const day = dayKeyOf(now);
   const id = usageId(listing.id, callerId, day);
-  const data = await store.get(MARKET_USAGE, id);
-  const current = typeof data?.calls === "number" ? data.calls : 0;
-  const next = current + 1;
-  const freeRemaining = Math.max(0, listing.freeDailyLimit - next);
-  const creditsCharged = next > listing.freeDailyLimit ? listing.creditsPerCall : 0;
-  await store.put(MARKET_USAGE, id, {
-    listingId: listing.id,
-    callerId,
-    dayKey: day,
-    calls: next,
-    credits: (typeof data?.credits === "number" ? data.credits : 0) + creditsCharged,
-    updatedAt: now,
-  });
+  const decisionFor = (current: Record<string, unknown> | null): AtomicDecision => {
+    const calls = typeof current?.calls === "number" ? current.calls : 0;
+    const next = calls + 1;
+    const creditsCharged = next > listing.freeDailyLimit ? listing.creditsPerCall : 0;
+    return {
+      commit: true,
+      // credits 가 0 이면 굳이 transform 을 만들지 않는다.
+      increment: creditsCharged > 0 ? { calls: 1, credits: creditsCharged } : { calls: 1 },
+      set: { listingId: listing.id, callerId, dayKey: day, updatedAt: now },
+    };
+  };
+
+  let callsToday: number;
+  let credits: number;
+  try {
+    const result = await store.atomicIncrement(MARKET_USAGE, id, decisionFor);
+    callsToday = typeof result.data?.calls === "number" ? result.data.calls : 0;
+    credits = typeof result.data?.credits === "number" ? result.data.credits : 0;
+  } catch {
+    // 업스트림 호출은 이미 성공했다. 집계만 실패한 경우 응답을 깨지 않도록 최선의 기록으로 넘긴다.
+    const current = await store.get(MARKET_USAGE, id);
+    const next = (typeof current?.calls === "number" ? current.calls : 0) + 1;
+    const charged = next > listing.freeDailyLimit ? listing.creditsPerCall : 0;
+    await store.patch(MARKET_USAGE, id, {
+      listingId: listing.id,
+      callerId,
+      dayKey: day,
+      calls: next,
+      credits: (typeof current?.credits === "number" ? current.credits : 0) + charged,
+      updatedAt: now,
+    });
+    callsToday = next;
+    credits = (typeof current?.credits === "number" ? current.credits : 0) + charged;
+  }
+
+  const creditsCharged = callsToday > listing.freeDailyLimit ? listing.creditsPerCall : 0;
   return {
     allowed: true,
-    callsToday: next,
-    freeRemaining,
+    callsToday,
+    freeRemaining: Math.max(0, listing.freeDailyLimit - callsToday),
     creditsCharged,
     dayKey: day,
   };

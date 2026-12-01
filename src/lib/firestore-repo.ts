@@ -28,7 +28,7 @@ import { ADMIN_OWNER_ID } from "./repository";
 import { getProvider } from "./providers";
 import type { SlotRecord } from "./types";
 
-type FsValue =
+export type FsValue =
   | { stringValue: string }
   | { integerValue: string }
   | { doubleValue: number }
@@ -40,6 +40,8 @@ type FsValue =
 export interface FsDocument {
   name?: string;
   fields?: Record<string, FsValue>;
+  /** 낙관적 잠금(compare-and-set)에 쓰는 서버 버전. */
+  updateTime?: string;
 }
 
 const COLLECTION = "slots";

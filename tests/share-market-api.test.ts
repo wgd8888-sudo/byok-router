@@ -91,6 +91,39 @@ describe("share invites api", () => {
     expect(response.status).toBe(403);
   });
 
+  it("고른 키만 묶어서 공유할 수 있다", async () => {
+    const slot = (await (
+      await slotsPost(
+        post(
+          "http://localhost/api/slots",
+          { providerId: "openai", label: "공유할 키", apiKey: "sk-pick-1234567890" },
+          cookieFor("alice"),
+        ),
+      )
+    ).json()) as { slot: { id: string } };
+
+    const created = await invitesPost(
+      post(
+        "http://localhost/api/share/invites",
+        { label: "한 키만", slotIds: [slot.slot.id], perDayCalls: 5, ttlDays: 7 },
+        cookieFor("alice"),
+      ),
+    );
+    expect(created.status).toBe(201);
+
+    const list = (await (await invitesGet(get("http://localhost/api/share/invites", cookieFor("alice")))).json()) as {
+      invites: Array<{ label: string; slotIds: number | "all" }>;
+    };
+    expect(list.invites[0]).toMatchObject({ label: "한 키만", slotIds: 1 });
+  });
+
+  it("공유 대상을 비우면 422", async () => {
+    const response = await invitesPost(
+      post("http://localhost/api/share/invites", { label: "빈 공유", slotIds: [], perDayCalls: 5, ttlDays: 7 }, cookieFor("alice")),
+    );
+    expect(response.status).toBe(422);
+  });
+
   it("폐기한 초대는 목록에서 비활성이 된다", async () => {
     const { id } = await createInvite("alice");
     const response = await inviteDelete(

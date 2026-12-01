@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { MemoryDocStore } from "./doc-store";
+import { MemoryDocStore, type DocStore } from "./doc-store";
 import {
   categoryAllowed,
   consumeShareUsage,
@@ -123,6 +123,41 @@ describe("share invites", () => {
     await consumeShareUsage(invite.id, "u_a", 1, store, NOW);
     const other = await consumeShareUsage(invite.id, "u_b", 1, store, NOW);
     expect(other.allowed).toBe(true);
+  });
+
+  it("동시에 몰려도 한도까지만 허용하고 호출 수가 유실되지 않는다", async () => {
+    const { invite } = await makeInvite();
+    const results = await Promise.all(
+      Array.from({ length: 30 }, () => consumeShareUsage(invite.id, "u_parallel", 5, store, NOW)),
+    );
+    expect(results.filter((usage) => usage.allowed)).toHaveLength(5);
+    const peek = await peekShareUsage(invite.id, "u_parallel", 5, store, NOW);
+    expect(peek.used).toBe(5);
+    expect(peek.remaining).toBe(0);
+    const granted = results.filter((usage) => usage.allowed).map((usage) => usage.used);
+    expect([...granted].sort((a, b) => a - b)).toEqual([1, 2, 3, 4, 5]);
+  });
+
+  it("원자적 경로가 실패해도 호출을 막지 않고 예전 방식으로 기록한다", async () => {
+    const { invite } = await makeInvite();
+    const inner = new MemoryDocStore();
+    const broken: DocStore = {
+      kind: inner.kind,
+      get: (collection, id) => inner.get(collection, id),
+      put: (collection, id, data) => inner.put(collection, id, data),
+      patch: (collection, id, partial) => inner.patch(collection, id, partial),
+      delete: (collection, id) => inner.delete(collection, id),
+      list: (collection, limit) => inner.list(collection, limit),
+      atomicIncrement: async () => {
+        throw new Error("store down");
+      },
+    };
+    const first = await consumeShareUsage(invite.id, "u_member", 2, broken, NOW);
+    expect(first).toMatchObject({ allowed: true, used: 1 });
+    const second = await consumeShareUsage(invite.id, "u_member", 2, broken, NOW);
+    expect(second).toMatchObject({ allowed: true, used: 2, remaining: 0 });
+    const third = await consumeShareUsage(invite.id, "u_member", 2, broken, NOW);
+    expect(third.allowed).toBe(false);
   });
 
   it("카테고리 범위를 지킨다", async () => {

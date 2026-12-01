@@ -236,20 +236,33 @@ export async function consumeShareUsage(
 ): Promise<ShareUsageSnapshot> {
   const day = dayKey(now);
   const id = usageId(inviteId, uid, day);
-  const data = await store.get(SHARE_USAGE, id);
-  const used = typeof data?.calls === "number" ? data.calls : 0;
-  if (used >= limit) {
-    return { allowed: false, used, limit, remaining: 0, dayKey: day };
+  try {
+    // 동시 호출이 겹쳐도 한도를 넘기지 않도록 읽기·판단·증가를 저장소 안에서 원자적으로 한다.
+    const result = await store.atomicIncrement(SHARE_USAGE, id, (current) => {
+      const used = typeof current?.calls === "number" ? current.calls : 0;
+      if (used >= limit) return { commit: false };
+      return {
+        commit: true,
+        increment: { calls: 1 },
+        set: { inviteId, uid, dayKey: day, updatedAt: now },
+      };
+    });
+    const used = typeof result.data?.calls === "number" ? result.data.calls : 0;
+    if (!result.committed) {
+      return { allowed: false, used, limit, remaining: 0, dayKey: day };
+    }
+    return { allowed: true, used, limit, remaining: Math.max(0, limit - used), dayKey: day };
+  } catch {
+    // 원자적 경로 자체가 실패하면(저장소 장애) 예전 방식으로 최소한 기록한다 — 호출을 막지 않는 쪽을 택한다.
+    const data = await store.get(SHARE_USAGE, id);
+    const used = typeof data?.calls === "number" ? data.calls : 0;
+    if (used >= limit) {
+      return { allowed: false, used, limit, remaining: 0, dayKey: day };
+    }
+    const next = used + 1;
+    await store.put(SHARE_USAGE, id, { inviteId, uid, dayKey: day, calls: next, updatedAt: now });
+    return { allowed: true, used: next, limit, remaining: Math.max(0, limit - next), dayKey: day };
   }
-  const next = used + 1;
-  await store.put(SHARE_USAGE, id, {
-    inviteId,
-    uid,
-    dayKey: day,
-    calls: next,
-    updatedAt: now,
-  });
-  return { allowed: true, used: next, limit, remaining: Math.max(0, limit - next), dayKey: day };
 }
 
 export interface ShareCategoryCheck {

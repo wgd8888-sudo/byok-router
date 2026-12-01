@@ -13,6 +13,32 @@ export interface DocRecord {
   data: Record<string, unknown>;
 }
 
+/** 원자적 갱신 판단. `decide` 는 동기 함수여야 한다(읽은 값과 적용 사이에 끼어들지 않도록). */
+export interface AtomicDecision {
+  /** false 면 아무것도 쓰지 않는다(한도 초과 등). */
+  commit: boolean;
+  /** 더할 필드. 정수/실수 모두 가능하며 없는 필드는 0 에서 시작한다. */
+  increment?: Record<string, number>;
+  /** 같은 쓰기에 함께 넣을 필드(있으면 덮어쓴다). */
+  set?: Record<string, unknown>;
+}
+
+export interface AtomicResult {
+  /** 조건을 만족해 실제로 반영됐는지. */
+  committed: boolean;
+  /** 반영 후(또는 거부 시 현재) 문서. 문서가 없고 거부했으면 null. */
+  data: Record<string, unknown> | null;
+  /** 충돌 재시도를 포함한 시도 횟수. */
+  attempts: number;
+}
+
+export type AtomicDecider = (current: Record<string, unknown> | null) => AtomicDecision;
+
+export interface AtomicOptions {
+  /** 낙관적 잠금 충돌 시 최대 시도(기본 12). */
+  maxAttempts?: number;
+}
+
 export interface DocStore {
   readonly kind: "memory" | "firestore";
   get(collection: string, id: string): Promise<Record<string, unknown> | null>;
@@ -20,6 +46,18 @@ export interface DocStore {
   patch(collection: string, id: string, partial: Record<string, unknown>): Promise<Record<string, unknown>>;
   delete(collection: string, id: string): Promise<boolean>;
   list(collection: string, limit?: number): Promise<DocRecord[]>;
+  /**
+   * 읽고-판단하고-더하기를 한 번에 처리한다(동시 호출 안전).
+   * 인메모리는 끼어들기 없는 한 구간에서, Firestore 는 `commit` 트랜잭션 + `increment` 변환 +
+   * `updateTime` 낙관적 잠금으로 처리한다. 한도 검사처럼 "현재 값에 따라 쓸지 말지"가 갈리는
+   * 카운터는 반드시 이 메서드를 쓴다.
+   */
+  atomicIncrement(
+    collection: string,
+    id: string,
+    decide: AtomicDecider,
+    options?: AtomicOptions,
+  ): Promise<AtomicResult>;
 }
 
 interface GlobalWithDocStore {
@@ -85,6 +123,30 @@ export class MemoryDocStore implements DocStore {
       .slice(0, limit)
       .map(([id, data]) => ({ id, data: { ...data } }));
   }
+
+  async atomicIncrement(
+    collection: string,
+    id: string,
+    decide: AtomicDecider,
+    _options: AtomicOptions = {},
+  ): Promise<AtomicResult> {
+    const bucket = this.collection(collection);
+    // 이 구간에는 await 가 없으므로 Node 의 단일 스레드 실행 안에서 끼어들 수 없다.
+    const current = bucket.get(id) ?? null;
+    const decision = decide(current ? { ...current } : null);
+    const attempts = 1;
+    if (!decision.commit) {
+      return { committed: false, data: current ? { ...current } : null, attempts };
+    }
+    const next: Record<string, unknown> = { ...(current ?? {}), ...(decision.set ?? {}) };
+    for (const [field, delta] of Object.entries(decision.increment ?? {})) {
+      if (!Number.isFinite(delta)) continue;
+      const base = typeof next[field] === "number" ? (next[field] as number) : 0;
+      next[field] = base + delta;
+    }
+    bucket.set(id, next);
+    return { committed: true, data: { ...next }, attempts };
+  }
 }
 
 export interface FirestoreDocStoreOptions {
@@ -122,6 +184,19 @@ export class FirestoreDocStore implements DocStore {
     const url = new URL(base);
     if (this.mode === "api_key" && this.apiKey) url.searchParams.set("key", this.apiKey);
     return url.toString();
+  }
+
+  /** `documents:commit` — 여러 쓰기를 한 트랜잭션으로 보낸다(여기서는 1건). */
+  private commitEndpoint(): string {
+    const suffix = `/v1/projects/${this.projectId}/databases/(default)/documents:commit`;
+    const base = this.emulator ? `http://${this.emulator}${suffix}` : `https://firestore.googleapis.com${suffix}`;
+    const url = new URL(base);
+    if (this.mode === "api_key" && this.apiKey) url.searchParams.set("key", this.apiKey);
+    return url.toString();
+  }
+
+  private documentName(collection: string, id: string): string {
+    return `projects/${this.projectId}/databases/(default)/documents/${collection}/${encodeURIComponent(id)}`;
   }
 
   private async authHeaders(): Promise<Record<string, string>> {
@@ -200,6 +275,93 @@ export class FirestoreDocStore implements DocStore {
       id: (document.name ?? "").split("/").pop() ?? "",
       data: decodeDocument(document),
     }));
+  }
+
+  /** 문서와 서버 버전(updateTime)을 함께 읽는다. 낙관적 잠금의 기준값이다. */
+  private async getVersioned(
+    collection: string,
+    id: string,
+  ): Promise<{ data: Record<string, unknown>; updateTime: string | null } | null> {
+    const response = await this.call(this.endpoint(`${collection}/${encodeURIComponent(id)}`));
+    if (response.status === 404) return null;
+    if (!response.ok) await this.fail(response);
+    const document = (await response.json()) as FsDocument;
+    return { data: decodeDocument(document), updateTime: document.updateTime ?? null };
+  }
+
+  /** commit 1건. 선행조건 불일치는 재시도 가능으로 돌려준다. */
+  private async commitWrite(
+    write: Record<string, unknown>,
+  ): Promise<{ ok: true } | { ok: false; retryable: boolean; error: string }> {
+    const response = await this.call(this.commitEndpoint(), {
+      method: "POST",
+      body: JSON.stringify({ writes: [write] }),
+    });
+    if (response.ok) return { ok: true };
+    const text = await response.text().catch(() => "");
+    // 409(ABORTED) · 404 · FAILED_PRECONDITION 은 다른 호출이 먼저 썼다는 뜻이다.
+    const retryable =
+      response.status === 409 ||
+      response.status === 404 ||
+      /FAILED_PRECONDITION|ABORTED|conflict|Concurrent/i.test(text);
+    return { ok: false, retryable, error: `Firestore ${response.status}: ${redactSecrets(text).slice(0, 200)}` };
+  }
+
+  async atomicIncrement(
+    collection: string,
+    id: string,
+    decide: AtomicDecider,
+    options: AtomicOptions = {},
+  ): Promise<AtomicResult> {
+    const maxAttempts = Math.max(1, options.maxAttempts ?? 12);
+    let lastError: string | null = null;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      const snapshot = await this.getVersioned(collection, id);
+      const decision = decide(snapshot ? { ...snapshot.data } : null);
+      if (!decision.commit) {
+        return { committed: false, data: snapshot?.data ?? null, attempts: attempt };
+      }
+
+      const increments = Object.entries(decision.increment ?? {}).filter(
+        ([, value]) => Number.isFinite(value) && value !== 0,
+      );
+      // 증가 필드는 본문에서 빼고 변환(increment)으로만 건드린다 — 동시 호출이 서로를 덮지 않는다.
+      const fields: Record<string, unknown> = { ...(snapshot?.data ?? {}), ...(decision.set ?? {}) };
+      for (const [field] of increments) delete fields[field];
+
+      const write: Record<string, unknown> = {
+        update: { name: this.documentName(collection, id), fields: encodeDocument(fields) },
+        currentDocument: snapshot
+          ? snapshot.updateTime
+            ? { updateTime: snapshot.updateTime }
+            : { exists: true }
+          : { exists: false },
+      };
+      if (increments.length > 0) {
+        write.updateTransforms = increments.map(([fieldPath, value]) => ({
+          fieldPath,
+          increment: Number.isInteger(value) ? { integerValue: String(value) } : { doubleValue: value },
+        }));
+      }
+
+      const result = await this.commitWrite(write);
+      if (result.ok) {
+        const data: Record<string, unknown> = { ...fields };
+        for (const [field, value] of increments) {
+          const base = typeof snapshot?.data[field] === "number" ? (snapshot.data[field] as number) : 0;
+          data[field] = base + value;
+        }
+        return { committed: true, data, attempts: attempt };
+      }
+      lastError = result.error;
+      if (!result.retryable) throw new Error(result.error);
+      // 같은 틱에 몰리지 않도록 지터를 준 지수 백오프로 물러났다가 다시 읽는다.
+      const backoff = Math.min(100, 2 ** attempt) + Math.floor(Math.random() * 8);
+      await new Promise((resolve) => setTimeout(resolve, backoff));
+    }
+
+    throw new Error(`카운터 갱신이 ${maxAttempts}회 충돌했습니다. ${lastError ?? ""}`.trim());
   }
 }
 

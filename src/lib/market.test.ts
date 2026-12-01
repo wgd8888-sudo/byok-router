@@ -149,6 +149,20 @@ describe("market usage and revenue", () => {
     expect(stats.totalCalls).toBe(2);
   });
 
+  it("동시 호출에도 호출 수·크레딧이 유실되지 않는다", async () => {
+    const item = await listing();
+    const results = await Promise.all(
+      Array.from({ length: 20 }, () => recordMarketCall(item, "u_burst", store, NOW)),
+    );
+    expect(results.map((result) => result.callsToday).sort((a, b) => a - b)).toEqual(
+      Array.from({ length: 20 }, (_, index) => index + 1),
+    );
+    const stats = await listingStats(item.id, { store, now: NOW });
+    expect(stats.totalCalls).toBe(20);
+    // 무료 2회를 넘긴 18건 × 호출당 2크레딧.
+    expect(stats.credits).toBe(36);
+  });
+
   it("예상 수익은 크레딧 × 기준 단가", () => {
     expect(estimateRevenueKrw(5, 10)).toBe(50);
     expect(estimateRevenueKrw(-3, 10)).toBe(0);

@@ -19,7 +19,7 @@ export async function GET(): Promise<Response> {
   return jsonOk({
     ok: true,
     service: "byok-router",
-    version: "0.2.0",
+    version: "0.2.1",
     stage: "phase-2-multitenant",
     mode: runtime.mode,
     demoReason: runtime.demoReason,

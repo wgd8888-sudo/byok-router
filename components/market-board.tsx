@@ -1,8 +1,9 @@
 "use client";
 
-import { CircleAlert, LoaderCircle, Plus, RefreshCw, ShoppingBag, Square } from "lucide-react";
+import { CircleAlert, LoaderCircle, Play, Plus, RefreshCw, ShoppingBag, Square } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import type { FormEvent } from "react";
+import { MarketCallPanel } from "@/components/market-call-panel";
 import { CATEGORY_META, CATEGORY_ORDER } from "@/src/lib/providers";
 import type { ApiCategory } from "@/src/lib/types";
 
@@ -13,6 +14,7 @@ interface Listing {
   description: string;
   category: ApiCategory;
   endpointUrl: string;
+  method: "GET" | "POST";
   creditsPerCall: number;
   creditValueKrw: number;
   freeDailyLimit: number;
@@ -44,6 +46,7 @@ export function MarketBoard() {
   const [freeLimit, setFreeLimit] = useState("20");
   const [payoutUrl, setPayoutUrl] = useState("");
   const [busy, setBusy] = useState(false);
+  const [openCallId, setOpenCallId] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -186,7 +189,16 @@ export function MarketBoard() {
                       후원하기
                     </a>
                   ) : null}
+                  <button
+                    className="ml-auto inline-flex items-center gap-1 rounded-md border border-line bg-panel-2 px-2 py-1 text-[10px] text-muted hover:text-ink"
+                    onClick={() => setOpenCallId((current) => (current === listing.id ? null : listing.id))}
+                    type="button"
+                  >
+                    <Play className="h-2.5 w-2.5" />
+                    {openCallId === listing.id ? "닫기" : "호출 시험"}
+                  </button>
                 </div>
+                {openCallId === listing.id ? <MarketCallPanel listing={listing} signedIn={signedIn} /> : null}
               </article>
             ))
           )}

@@ -1,7 +1,7 @@
 import { jsonError, jsonOk, readJsonBody } from "@/src/lib/http";
 import { getRuntime } from "@/src/lib/runtime";
 import { requirePrincipal } from "@/src/lib/session-user";
-import { createShareInvite, listShareInvites, type CreateInviteInput } from "@/src/lib/sharing";
+import { createShareInvite, listShareInvites, shareUsageToday, type CreateInviteInput } from "@/src/lib/sharing";
 import type { ApiCategory } from "@/src/lib/types";
 
 export const dynamic = "force-dynamic";
@@ -14,18 +14,30 @@ export async function GET(request: Request): Promise<Response> {
   if ("response" in guard) return guard.response;
 
   const invites = await listShareInvites(guard.principal.ownerId);
+  const usage = await shareUsageToday(invites);
   return jsonOk({
-    invites: invites.map((invite) => ({
-      id: invite.id,
-      label: invite.label,
-      slotIds: invite.slotIds === "all" ? "all" : invite.slotIds.length,
-      categories: invite.categories,
-      perDayCalls: invite.perDayCalls,
-      expiresAt: new Date(invite.expiresAt).toISOString(),
-      createdAt: new Date(invite.createdAt).toISOString(),
-      revokedAt: invite.revokedAt ? new Date(invite.revokedAt).toISOString() : null,
-      active: invite.revokedAt === null && invite.expiresAt > Date.now(),
-    })),
+    invites: invites.map((invite) => {
+      const today = usage.get(invite.id);
+      return {
+        id: invite.id,
+        label: invite.label,
+        slotIds: invite.slotIds === "all" ? "all" : invite.slotIds.length,
+        categories: invite.categories,
+        perDayCalls: invite.perDayCalls,
+        expiresAt: new Date(invite.expiresAt).toISOString(),
+        createdAt: new Date(invite.createdAt).toISOString(),
+        revokedAt: invite.revokedAt ? new Date(invite.revokedAt).toISOString() : null,
+        active: invite.revokedAt === null && invite.expiresAt > Date.now(),
+        /** 초대 하나의 오늘 합계(읽기 전용). 한도 판정은 호출 시점에 따로 한다. */
+        todayUsage: {
+          used: today?.used ?? 0,
+          limit: today?.limit ?? invite.perDayCalls,
+          remaining: today?.remaining ?? invite.perDayCalls,
+          callers: today?.callers ?? 0,
+          dayKey: today?.dayKey ?? new Date().toISOString().slice(0, 10),
+        },
+      };
+    }),
   });
 }
 

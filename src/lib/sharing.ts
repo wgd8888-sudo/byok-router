@@ -10,7 +10,7 @@
  */
 import { createHash, randomBytes } from "node:crypto";
 import type { ApiCategory } from "./types";
-import { getDocStore, type DocStore } from "./doc-store";
+import { getDocStore, type DocRecord, type DocStore } from "./doc-store";
 
 export const SHARE_INVITES = "shareInvites";
 export const SHARE_GRANTS = "shareGrants";
@@ -263,6 +263,61 @@ export async function consumeShareUsage(
     await store.put(SHARE_USAGE, id, { inviteId, uid, dayKey: day, calls: next, updatedAt: now });
     return { allowed: true, used: next, limit, remaining: Math.max(0, limit - next), dayKey: day };
   }
+}
+
+export interface InviteUsageToday {
+  inviteId: string;
+  used: number;
+  limit: number;
+  remaining: number;
+  /** 오늘 이 초대로 호출한 서로 다른 사용자 수. */
+  callers: number;
+  dayKey: string;
+}
+
+/**
+ * 초대별 오늘 사용량 합계 — 소유자 화면용 읽기 전용 조회.
+ *
+ * 사용 기록은 (초대, 사용자, 날짜) 단위 문서라서, 초대 하나의 오늘 합계는 오늘 문서를 모아 더한다.
+ * 최근 500건 창에서 오늘 것만 합산하며(개인·팀 규모 전제), 한도 판정에는 쓰지 않는다.
+ * 조회가 실패해도 화면이 깨지지 않도록 0 부터 시작한 합계를 돌려준다.
+ */
+export async function shareUsageToday(
+  invites: Array<Pick<ShareInvite, "id" | "perDayCalls">>,
+  store: DocStore = getDocStore(),
+  now = Date.now(),
+): Promise<Map<string, InviteUsageToday>> {
+  const day = dayKey(now);
+  const totals = new Map<string, InviteUsageToday>();
+  for (const invite of invites) {
+    totals.set(invite.id, {
+      inviteId: invite.id,
+      used: 0,
+      limit: invite.perDayCalls,
+      remaining: Math.max(0, invite.perDayCalls),
+      callers: 0,
+      dayKey: day,
+    });
+  }
+  if (totals.size === 0) return totals;
+
+  let docs: DocRecord[];
+  try {
+    docs = await store.list(SHARE_USAGE, 500);
+  } catch {
+    return totals;
+  }
+  for (const doc of docs) {
+    if (doc.data.dayKey !== day) continue;
+    const inviteId = typeof doc.data.inviteId === "string" ? doc.data.inviteId : "";
+    const entry = totals.get(inviteId);
+    if (!entry) continue;
+    const calls = typeof doc.data.calls === "number" ? doc.data.calls : 0;
+    entry.used += calls;
+    if (calls > 0) entry.callers += 1;
+  }
+  for (const entry of totals.values()) entry.remaining = Math.max(0, entry.limit - entry.used);
+  return totals;
 }
 
 export interface ShareCategoryCheck {

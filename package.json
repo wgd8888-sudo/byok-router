@@ -1,8 +1,8 @@
 {
   "name": "byok-router",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "private": true,
-  "description": "BYOK personal API key / quota router — envelope-encrypted keys, adaptive hybrid routing, multi-tenant auth, team sharing, legal API marketplace (v0.2)",
+  "description": "BYOK personal API key / quota router — envelope-encrypted keys, adaptive hybrid routing, multi-tenant auth, team sharing, legal API marketplace (v0.2) — in-app market call console",
   "scripts": {
     "dev": "next dev",
     "build": "next build",

@@ -19,7 +19,7 @@ export async function GET(): Promise<Response> {
   return jsonOk({
     ok: true,
     service: "byok-router",
-    version: "0.2.1",
+    version: "0.2.2",
     stage: "phase-2-multitenant",
     mode: runtime.mode,
     demoReason: runtime.demoReason,
@@ -80,7 +80,7 @@ export async function GET(): Promise<Response> {
       memberAuth: "firebase-id-token (RS256 via public x509)",
       tenantIsolation: "ownerId-scoped slot repository",
       sharing: "invite code + per-day cap + expiry + category scope",
-      market: "credits + free daily limit, no payment collection",
+      market: "credits + free daily limit, no payment collection; in-app call console (/market)",
     },
     providers: PROVIDER_LIST.map((provider) => ({
       id: provider.id,

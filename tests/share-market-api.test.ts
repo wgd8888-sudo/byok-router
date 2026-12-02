@@ -149,6 +149,32 @@ describe("share invites api", () => {
     expect(data.usage).toMatchObject({ limit: 2, remaining: 2 });
   });
 
+  it("초대 목록에 초대별 오늘 사용량이 함께 온다", async () => {
+    await slotsPost(
+      post(
+        "http://localhost/api/slots",
+        { providerId: "openai", label: "공유 키", apiKey: "sk-share-1234567890" },
+        cookieFor("alice"),
+      ),
+    );
+    const { code, id } = await createInvite("alice", { perDayCalls: 5 });
+    await redeemPost(post("http://localhost/api/share/redeem", { code }, cookieFor("bob")));
+    const ctx = { params: Promise.resolve({ code }) };
+    for (let i = 0; i < 2; i += 1) {
+      const call = await sharedProxyPost(
+        post(`http://localhost/api/v1/share/${code}`, { providerId: "openai" }, cookieFor("bob")),
+        ctx,
+      );
+      expect(call.status).toBe(200);
+    }
+
+    const list = (await (await invitesGet(get("http://localhost/api/share/invites", cookieFor("alice")))).json()) as {
+      invites: Array<{ id: string; todayUsage: { used: number; limit: number; remaining: number; callers: number } }>;
+    };
+    const row = list.invites.find((invite) => invite.id === id);
+    expect(row?.todayUsage).toMatchObject({ used: 2, limit: 5, remaining: 3, callers: 1 });
+  });
+
   it("엉터리 코드는 404", async () => {
     const response = await redeemPost(
       post("http://localhost/api/share/redeem", { code: "aaaaaaaaaaaaaaaaaaaa" }, cookieFor("bob")),

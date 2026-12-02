@@ -13,6 +13,7 @@ import {
   peekShareUsage,
   redeemShareInvite,
   revokeShareInvite,
+  shareUsageToday,
 } from "./sharing";
 
 const NOW = Date.UTC(2026, 10, 30, 3, 0, 0);
@@ -173,5 +174,65 @@ describe("share invites", () => {
     expect(inviteUsable(invite, NOW).ok).toBe(true);
     expect(inviteUsable({ ...invite, revokedAt: NOW }, NOW).reason).toBe("revoked");
     expect(inviteUsable(null, NOW).reason).toBe("missing");
+  });
+});
+
+describe("invite usage summary", () => {
+  it("초대별 오늘 사용량과 남은 한도를 모은다", async () => {
+    const { invite } = await makeInvite();
+    await consumeShareUsage(invite.id, "u_a", 5, store, NOW);
+    await consumeShareUsage(invite.id, "u_a", 5, store, NOW);
+    await consumeShareUsage(invite.id, "u_b", 5, store, NOW);
+
+    const totals = await shareUsageToday([{ id: invite.id, perDayCalls: 5 }], store, NOW);
+    const summary = totals.get(invite.id);
+    expect(summary).toMatchObject({ used: 3, limit: 5, remaining: 2, callers: 2 });
+  });
+
+  it("다른 날·다른 초대의 사용량은 세지 않는다", async () => {
+    const first = await makeInvite();
+    const second = await createShareInvite(
+      { ownerId: "u_owner", label: "둘째", slotIds: "all", categories: [], perDayCalls: 7, ttlDays: 7 },
+      store,
+      NOW,
+    );
+    await consumeShareUsage(first.invite.id, "u_a", 5, store, NOW);
+    await consumeShareUsage(second.invite.id, "u_a", 7, store, NOW);
+    // 하루 전 사용량은 오늘 합계에서 빠진다.
+    await consumeShareUsage(first.invite.id, "u_a", 5, store, NOW - 24 * 60 * 60 * 1000);
+
+    const totals = await shareUsageToday(
+      [
+        { id: first.invite.id, perDayCalls: first.invite.perDayCalls },
+        { id: second.invite.id, perDayCalls: second.invite.perDayCalls },
+      ],
+      store,
+      NOW,
+    );
+    expect(totals.get(first.invite.id)).toMatchObject({ used: 1, limit: 3, remaining: 2 });
+    expect(totals.get(second.invite.id)).toMatchObject({ used: 1, limit: 7, remaining: 6 });
+  });
+
+  it("사용 기록이 없는 초대도 0 으로 채워 돌려준다", async () => {
+    const { invite } = await makeInvite();
+    const totals = await shareUsageToday([{ id: invite.id, perDayCalls: 10 }], store, NOW);
+    expect(totals.get(invite.id)).toMatchObject({ used: 0, remaining: 10, callers: 0 });
+  });
+
+  it("조회가 실패해도 초대 목록을 깨지 않는다", async () => {
+    const inner = new MemoryDocStore();
+    const broken: DocStore = {
+      kind: inner.kind,
+      get: (collection, id) => inner.get(collection, id),
+      put: (collection, id, data) => inner.put(collection, id, data),
+      patch: (collection, id, partial) => inner.patch(collection, id, partial),
+      delete: (collection, id) => inner.delete(collection, id),
+      list: async () => {
+        throw new Error("store down");
+      },
+      atomicIncrement: (collection, id, decide, options) => inner.atomicIncrement(collection, id, decide, options),
+    };
+    const totals = await shareUsageToday([{ id: "inv_x", perDayCalls: 4 }], broken, NOW);
+    expect(totals.get("inv_x")).toMatchObject({ used: 0, remaining: 4 });
   });
 });

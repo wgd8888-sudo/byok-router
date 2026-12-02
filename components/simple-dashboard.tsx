@@ -40,6 +40,7 @@ interface InviteRow {
   perDayCalls: number;
   expiresAt: string;
   active: boolean;
+  todayUsage?: { used: number; limit: number; remaining: number; callers: number; dayKey: string };
 }
 
 const HEALTH_LABEL: Record<string, string> = {
@@ -622,23 +623,43 @@ export function SimpleDashboard() {
 
             {invites.length > 0 ? (
               <ul className="mt-3 space-y-1.5">
-                {invites.map((invite) => (
-                  <li className="flex items-center justify-between gap-2 rounded-lg border border-line bg-panel-2 px-3 py-2" key={invite.id}>
-                    <div className="min-w-0">
-                      <p className="truncate text-[11px] font-medium">{invite.label}</p>
+                {invites.map((invite) => {
+                  const usage = invite.todayUsage;
+                  const limit = usage?.limit ?? invite.perDayCalls;
+                  const used = usage?.used ?? 0;
+                  const ratio = limit > 0 ? Math.min(1, used / limit) : 0;
+                  return (
+                  <li className="rounded-lg border border-line bg-panel-2 px-3 py-2" key={invite.id}>
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="truncate text-[11px] font-medium">{invite.label}</p>
+                        <p className="mono text-[10px] text-muted">
+                          하루 {invite.perDayCalls}회 · {summarizeShareScope(invite.slotIds)} · ~{invite.expiresAt.slice(0, 10)}
+                        </p>
+                      </div>
+                      {invite.active ? (
+                        <button className="shrink-0 text-[10px] text-bad hover:underline" onClick={() => void revokeInvite(invite.id)} type="button">
+                          폐기
+                        </button>
+                      ) : (
+                        <span className="shrink-0 text-[10px] text-muted">종료</span>
+                      )}
+                    </div>
+                    <div className="mt-1.5 flex items-center gap-2">
+                      <div className="h-1 w-16 overflow-hidden rounded-full bg-panel ring-1 ring-inset ring-line">
+                        <div
+                          className={`h-full rounded-full ${used >= limit && limit > 0 ? "bg-bad" : "bg-gradient-to-r from-emerald-400 to-cyan-500"}`}
+                          style={{ width: `${Math.round(ratio * 100)}%` }}
+                        />
+                      </div>
                       <p className="mono text-[10px] text-muted">
-                        하루 {invite.perDayCalls}회 · {summarizeShareScope(invite.slotIds)} · ~{invite.expiresAt.slice(0, 10)}
+                        오늘 {used} / {limit}회
+                        {usage && usage.callers > 0 ? ` · ${usage.callers}명` : ""}
                       </p>
                     </div>
-                    {invite.active ? (
-                      <button className="text-[10px] text-bad hover:underline" onClick={() => void revokeInvite(invite.id)} type="button">
-                        폐기
-                      </button>
-                    ) : (
-                      <span className="text-[10px] text-muted">종료</span>
-                    )}
                   </li>
-                ))}
+                  );
+                })}
               </ul>
             ) : null}
           </div>

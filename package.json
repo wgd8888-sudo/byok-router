@@ -13,6 +13,7 @@
     "verify": "tsc --noEmit && vitest run && next build"
   },
   "dependencies": {
+    "@vercel/analytics": "^2.0.1",
     "clsx": "^2.1.1",
     "firebase": "^11.10.0",
     "lucide-react": "^1.83.0",

@@ -13,6 +13,14 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { CATEGORY_META, CATEGORY_ORDER, providersByCategory } from "@/src/lib/providers";
+import { pageMetadata, SITE_DESCRIPTION, SITE_TITLE } from "@/src/lib/site";
+import { jsonLdScriptContent, softwareApplicationJsonLd } from "@/src/lib/structured-data";
+
+export const metadata = pageMetadata({
+  title: SITE_TITLE,
+  description: SITE_DESCRIPTION,
+  path: "/",
+});
 
 const STEPS = [
   {
@@ -65,6 +73,10 @@ const FEATURES = [
 export default function LandingPage() {
   return (
     <div className="mx-auto max-w-6xl px-5 pb-16 pt-10">
+      <script
+        dangerouslySetInnerHTML={{ __html: jsonLdScriptContent(softwareApplicationJsonLd()) }}
+        type="application/ld+json"
+      />
       {/* Hero */}
       <section className="relative overflow-hidden rounded-[28px] border border-line bg-panel">
         <div className="grid-backdrop pointer-events-none absolute inset-0" />

@@ -1,9 +1,16 @@
 "use client";
 
 import { CircleAlert, LoaderCircle, Play, Plus, RefreshCw, ShoppingBag, Square } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import type { FormEvent } from "react";
 import { MarketCallPanel } from "@/components/market-call-panel";
+import {
+  countByCategory,
+  DEFAULT_MARKET_FILTER,
+  filterAndSortListings,
+  type MarketFilter,
+  type MarketSort,
+} from "@/src/lib/market-filter";
 import { CATEGORY_META, CATEGORY_ORDER } from "@/src/lib/providers";
 import type { ApiCategory } from "@/src/lib/types";
 
@@ -18,6 +25,8 @@ interface Listing {
   creditsPerCall: number;
   creditValueKrw: number;
   freeDailyLimit: number;
+  callCount: number;
+  createdAt: number;
   payoutUrl: string | null;
   docsUrl: string | null;
   status: "active" | "paused";
@@ -30,6 +39,14 @@ interface MyListing extends Listing {
 
 const inputClass =
   "w-full rounded-xl border border-line bg-canvas px-3 py-2 text-sm outline-none transition focus:border-accent/60 focus:ring-2 focus:ring-accent/20";
+
+function chipClass(active: boolean): string {
+  return `inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] transition ${
+    active
+      ? "border-accent/40 bg-accent-soft font-semibold text-accent"
+      : "border-line bg-panel-2 text-muted hover:text-ink"
+  }`;
+}
 
 export function MarketBoard() {
   const [listings, setListings] = useState<Listing[]>([]);
@@ -47,12 +64,13 @@ export function MarketBoard() {
   const [payoutUrl, setPayoutUrl] = useState("");
   const [busy, setBusy] = useState(false);
   const [openCallId, setOpenCallId] = useState<string | null>(null);
+  const [filter, setFilter] = useState<MarketFilter>(DEFAULT_MARKET_FILTER);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (fresh = false) => {
     setLoading(true);
     try {
       const [listResponse, sessionResponse] = await Promise.all([
-        fetch("/api/market/listings", { cache: "no-store" }),
+        fetch(`/api/market/listings${fresh ? "?fresh=1" : ""}`, { cache: "no-store" }),
         fetch("/api/auth/session", { cache: "no-store" }),
       ]);
       const listData = (await listResponse.json()) as { listings: Listing[] };
@@ -105,7 +123,7 @@ export function MarketBoard() {
       setDescription("");
       setEndpointUrl("");
       setPayoutUrl("");
-      await load();
+      await load(true);
     } finally {
       setBusy(false);
     }
@@ -117,8 +135,12 @@ export function MarketBoard() {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ status }),
     });
-    await load();
+    await load(true);
   }
+
+  const visible = useMemo(() => filterAndSortListings(listings, filter), [listings, filter]);
+  const counts = useMemo(() => countByCategory(listings), [listings]);
+  const filterActive = filter.category !== "all" || filter.freeOnly;
 
   return (
     <div className="mx-auto max-w-5xl px-5 pb-16 pt-8">
@@ -153,8 +175,66 @@ export function MarketBoard() {
       <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_360px]">
         <section className="space-y-3">
           <h2 className="flex items-center gap-2 text-base font-semibold">
-            <ShoppingBag className="h-4 w-4 text-accent" /> 공개된 API ({listings.length})
+            <ShoppingBag className="h-4 w-4 text-accent" /> 공개된 API ({filterActive ? `${visible.length} / ${listings.length}` : listings.length})
           </h2>
+
+          <div className="space-y-2 rounded-2xl border border-line bg-panel p-3">
+            <div className="flex flex-wrap gap-1.5">
+              <button
+                aria-pressed={filter.category === "all"}
+                className={chipClass(filter.category === "all")}
+                onClick={() => setFilter((current) => ({ ...current, category: "all" }))}
+                type="button"
+              >
+                전체 <span className="mono text-[10px] opacity-70">{counts.all}</span>
+              </button>
+              {CATEGORY_ORDER.map((key) => (
+                <button
+                  aria-pressed={filter.category === key}
+                  className={chipClass(filter.category === key)}
+                  key={key}
+                  onClick={() => setFilter((current) => ({ ...current, category: key }))}
+                  type="button"
+                >
+                  {CATEGORY_META[key].label} <span className="mono text-[10px] opacity-70">{counts[key]}</span>
+                </button>
+              ))}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-panel-2 px-2.5 py-1.5 text-[11px] text-muted">
+                <input
+                  checked={filter.freeOnly}
+                  className="h-3 w-3 accent-emerald-500"
+                  onChange={(e) => setFilter((current) => ({ ...current, freeOnly: e.target.checked }))}
+                  type="checkbox"
+                />
+                무료 호출만
+              </label>
+              <select
+                aria-label="정렬"
+                className="rounded-lg border border-line bg-panel-2 px-2 py-1.5 text-[11px] text-muted outline-none focus:border-accent/60"
+                onChange={(e) => setFilter((current) => ({ ...current, sort: e.target.value as MarketSort }))}
+                value={filter.sort}
+              >
+                <option value="newest">최신순</option>
+                <option value="popular">인기순 (호출 많은 순)</option>
+                <option value="name">이름순 (가나다)</option>
+              </select>
+              {filterActive ? (
+                <button
+                  className="inline-flex items-center gap-1 text-[10px] text-accent underline decoration-dotted underline-offset-4"
+                  onClick={() => setFilter((current) => ({ ...current, category: "all", freeOnly: false }))}
+                  type="button"
+                >
+                  필터 초기화
+                </button>
+              ) : null}
+              <span className="ml-auto text-[10px] text-muted">
+                표시 {visible.length} / 전체 {listings.length}
+              </span>
+            </div>
+          </div>
+
           {loading ? (
             <p className="flex items-center gap-2 rounded-2xl border border-line bg-panel px-4 py-10 text-xs text-muted">
               <LoaderCircle className="h-4 w-4 animate-spin" /> 불러오는 중…
@@ -163,8 +243,12 @@ export function MarketBoard() {
             <p className="rounded-2xl border border-dashed border-line bg-panel px-6 py-12 text-center text-xs text-muted">
               아직 공개된 API 가 없습니다. 첫 번째로 올려 보세요.
             </p>
+          ) : visible.length === 0 ? (
+            <p className="rounded-2xl border border-dashed border-line bg-panel px-6 py-12 text-center text-xs text-muted">
+              이 조건에 맞는 API 가 없습니다. 필터를 바꿔 보세요.
+            </p>
           ) : (
-            listings.map((listing) => (
+            visible.map((listing) => (
               <article className="rounded-2xl border border-line bg-panel p-4" key={listing.id}>
                 <div className="flex flex-wrap items-center gap-2">
                   <p className="text-sm font-semibold">{listing.name}</p>
@@ -179,6 +263,7 @@ export function MarketBoard() {
                 <p className="mono mt-2 truncate text-[10px] text-muted">{listing.endpointUrl}</p>
                 <div className="mt-2 flex flex-wrap items-center gap-3 text-[10px] text-muted">
                   <span>올린 사람 {listing.ownerLabel || "익명"}</span>
+                  <span className="mono">호출 {listing.callCount.toLocaleString()}회</span>
                   {listing.docsUrl ? (
                     <a className="underline decoration-dotted underline-offset-4" href={listing.docsUrl} rel="noreferrer" target="_blank">
                       문서

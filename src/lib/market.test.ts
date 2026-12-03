@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { resolveMasterKey } from "./crypto";
-import { MemoryDocStore } from "./doc-store";
+import { MemoryDocStore, type DocStore } from "./doc-store";
 import {
   buildMarketUrl,
   createListing,
@@ -9,6 +9,8 @@ import {
   getListing,
   listListings,
   listListingsByOwner,
+  listPublicListings,
+  invalidatePublicListings,
   listingSecret,
   listingStats,
   recordMarketCall,
@@ -161,6 +163,8 @@ describe("market usage and revenue", () => {
     expect(stats.totalCalls).toBe(20);
     // 무료 2회를 넘긴 18건 × 호출당 2크레딧.
     expect(stats.credits).toBe(36);
+    // 공개 목록 '인기' 정렬에 쓰는 누적 카운터도 정확히 20 이다.
+    expect((await getListing(item.id, store))?.callCount).toBe(20);
   });
 
   it("예상 수익은 크레딧 × 기준 단가", () => {
@@ -173,5 +177,109 @@ describe("market usage and revenue", () => {
     const url = buildMarketUrl(item, "/today", "city=seoul");
     expect(url.toString()).toBe("https://api.example.com/weather/today?city=seoul");
     expect(() => buildMarketUrl(item, "/../admin")).toThrow();
+  });
+});
+
+function countingStore(): { store: DocStore; lists: () => number } {
+  const inner = new MemoryDocStore();
+  let listCalls = 0;
+  return {
+    store: {
+      kind: "memory",
+      get: (collection, id) => inner.get(collection, id),
+      put: (collection, id, data) => inner.put(collection, id, data),
+      patch: (collection, id, partial) => inner.patch(collection, id, partial),
+      delete: (collection, id) => inner.delete(collection, id),
+      list: (collection, limit) => {
+        listCalls += 1;
+        return inner.list(collection, limit);
+      },
+      atomicIncrement: (collection, id, decide, options) => inner.atomicIncrement(collection, id, decide, options),
+    },
+    lists: () => listCalls,
+  };
+}
+
+describe("public listings cache", () => {
+  it("TTL 동안은 저장소를 다시 읽지 않는다", async () => {
+    const { store: counted, lists } = countingStore();
+    const created = await createListing(baseInput(), { store: counted, kek: KEK, now: NOW });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    expect(created.listing.callCount).toBe(0);
+
+    const baseline = lists();
+    const first = await listPublicListings({ store: counted, now: NOW, ttlMs: 30_000 });
+    expect(first).toMatchObject({ cached: false, ageMs: 0 });
+    expect(first.listings.map((listing) => listing.id)).toEqual([created.listing.id]);
+
+    const second = await listPublicListings({ store: counted, now: NOW + 5_000, ttlMs: 30_000 });
+    expect(second).toMatchObject({ cached: true, ageMs: 5_000 });
+    expect(second.listings.map((listing) => listing.id)).toEqual([created.listing.id]);
+    expect(lists()).toBe(baseline + 1);
+  });
+
+  it("TTL 이 지나면 다시 읽는다", async () => {
+    const { store: counted } = countingStore();
+    await createListing(baseInput(), { store: counted, kek: KEK, now: NOW });
+    await listPublicListings({ store: counted, now: NOW, ttlMs: 1_000 });
+    const later = await listPublicListings({ store: counted, now: NOW + 1_500, ttlMs: 1_000 });
+    expect(later.cached).toBe(false);
+  });
+
+  it("저장소가 바뀌면 예전 캐시를 쓰지 않는다(테스트·초기화 안전)", async () => {
+    const firstStore = countingStore();
+    await createListing(baseInput(), { store: firstStore.store, kek: KEK, now: NOW });
+    await listPublicListings({ store: firstStore.store, now: NOW, ttlMs: 30_000 });
+
+    const secondStore = countingStore();
+    const result = await listPublicListings({ store: secondStore.store, now: NOW, ttlMs: 30_000 });
+    expect(result.cached).toBe(false);
+    expect(result.listings).toEqual([]);
+  });
+
+  it("무효화하면 즉시 다시 읽는다", async () => {
+    const { store: counted } = countingStore();
+    await createListing(baseInput(), { store: counted, kek: KEK, now: NOW });
+    await listPublicListings({ store: counted, now: NOW, ttlMs: 30_000 });
+    invalidatePublicListings();
+    const refreshed = await listPublicListings({ store: counted, now: NOW + 100, ttlMs: 30_000 });
+    expect(refreshed.cached).toBe(false);
+  });
+
+  it("중지하면 캐시가 비워지고 공개 목록에서 빠진다", async () => {
+    const { store: counted } = countingStore();
+    const created = await createListing(baseInput(), { store: counted, kek: KEK, now: NOW });
+    if (!created.ok) throw new Error("listing failed");
+    await listPublicListings({ store: counted, now: NOW, ttlMs: 30_000 });
+
+    const paused = await setListingStatus("u_owner", created.listing.id, "paused", counted, NOW + 1_000);
+    expect(paused?.status).toBe("paused");
+
+    const after = await listPublicListings({ store: counted, now: NOW + 2_000, ttlMs: 30_000 });
+    expect(after.cached).toBe(false);
+    expect(after.listings).toEqual([]);
+  });
+
+  it("새로 등록한 목록은 바로 공개 목록에 보인다", async () => {
+    const { store: counted } = countingStore();
+    expect((await listPublicListings({ store: counted, now: NOW, ttlMs: 30_000 })).listings).toEqual([]);
+
+    const created = await createListing(baseInput({ name: "새 API" }), { store: counted, kek: KEK, now: NOW });
+    expect(created.ok).toBe(true);
+    const after = await listPublicListings({ store: counted, now: NOW + 500, ttlMs: 30_000 });
+    expect(after.cached).toBe(false);
+    expect(after.listings.map((listing) => listing.name)).toEqual(["새 API"]);
+  });
+
+  it("호출 수는 공개 목록에 실려 인기 정렬 근거가 된다", async () => {
+    const { store: counted } = countingStore();
+    const created = await createListing(baseInput(), { store: counted, kek: KEK, now: NOW });
+    if (!created.ok) throw new Error("listing failed");
+    await recordMarketCall(created.listing, "u_caller", counted, NOW);
+    await recordMarketCall(created.listing, "u_caller", counted, NOW);
+
+    const snapshot = await listPublicListings({ store: counted, now: NOW, ttlMs: 30_000 });
+    expect(snapshot.listings[0]).toMatchObject({ id: created.listing.id, callCount: 2 });
   });
 });

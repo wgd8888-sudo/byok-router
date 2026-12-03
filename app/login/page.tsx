@@ -1,12 +1,15 @@
 import { authConfig } from "@/src/lib/auth";
 import { firebaseWebConfig } from "@/src/lib/firebase-id-token";
+import { pageMetadata } from "@/src/lib/site";
 import { AuthPanel } from "@/components/auth-panel";
 
 export const dynamic = "force-dynamic";
 
-export const metadata = {
-  title: "로그인 · BYOK Router",
-};
+export const metadata = pageMetadata({
+  title: "로그인 — BYOK Router",
+  description: "이메일·Google 계정으로 로그인해 내 API 키 보관함과 공유 초대를 관리합니다. 카드 등록 없이 무료입니다.",
+  path: "/login",
+});
 
 export default function LoginPage() {
   const config = authConfig();

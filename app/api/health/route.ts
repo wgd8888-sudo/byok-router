@@ -4,6 +4,7 @@ import { authConfig } from "@/src/lib/auth";
 import { CATEGORY_META, CATEGORY_ORDER, PROVIDER_LIST } from "@/src/lib/providers";
 import { firestoreConfigured, firestoreCredentialMode, firestoreLastError } from "@/src/lib/repository";
 import { getRuntime } from "@/src/lib/runtime";
+import { SITE_VERSION } from "@/src/lib/site";
 import { MAX_BODY_BYTES, MAX_SLOTS } from "@/src/lib/validation";
 
 export const dynamic = "force-dynamic";
@@ -19,7 +20,7 @@ export async function GET(): Promise<Response> {
   return jsonOk({
     ok: true,
     service: "byok-router",
-    version: "0.2.2",
+    version: SITE_VERSION,
     stage: "phase-2-multitenant",
     mode: runtime.mode,
     demoReason: runtime.demoReason,

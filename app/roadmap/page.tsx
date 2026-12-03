@@ -16,11 +16,13 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import type { ReactNode } from "react";
+import { pageMetadata } from "@/src/lib/site";
 
-export const metadata = {
+export const metadata = pageMetadata({
   title: "로드맵 — BYOK Router",
   description: "1단계 코어 MVP 이후: Firestore 영속화, 스트리밍, 키 로테이션, 약관을 지키는 2층 상호 보완 풀.",
-};
+  path: "/roadmap",
+});
 
 const PHASES = [
   {

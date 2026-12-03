@@ -287,10 +287,10 @@ describe("market api", () => {
     expect(created.status).toBe(201);
 
     const list = (await (await listingsGet(get("http://localhost/api/market/listings"))).json()) as {
-      listings: Array<{ name: string; creditsPerCall: number }>;
+      listings: Array<{ name: string; creditsPerCall: number; callCount: number }>;
     };
     expect(list.listings).toHaveLength(1);
-    expect(list.listings[0]).toMatchObject({ name: "우리 날씨 API", creditsPerCall: 2 });
+    expect(list.listings[0]).toMatchObject({ name: "우리 날씨 API", creditsPerCall: 2, callCount: 0 });
 
     const mine = (await (await mineGet(get("http://localhost/api/market/listings/mine", cookieFor("alice")))).json()) as {
       listings: Array<{ stats: { todayCalls: number }; estimatedRevenueKrw: number }>;
@@ -310,6 +310,37 @@ describe("market api", () => {
       ),
     );
     expect(response.status).toBe(422);
+  });
+
+  it("공개 목록은 범주로 거를 수 있고 캐시 적중을 헤더로 알린다", async () => {
+    await listingsPost(post("http://localhost/api/market/listings", listingBody, cookieFor("alice")));
+    await listingsPost(
+      post(
+        "http://localhost/api/market/listings",
+        { ...listingBody, name: "AI 번역 API", category: "ai" },
+        cookieFor("alice"),
+      ),
+    );
+
+    // 등록(POST)이 캐시를 비우므로 첫 GET 은 저장소를 다시 읽는다.
+    const first = await listingsGet(get("http://localhost/api/market/listings"));
+    expect(first.status).toBe(200);
+    expect(first.headers.get("x-market-listings")).toBe("miss");
+    const all = (await first.json()) as { listings: Array<{ name: string }>; total: number };
+    expect(all.total).toBe(2);
+
+    // 바로 다음 요청은 같은 목록을 메모리에서 돌려준다.
+    const second = await listingsGet(get("http://localhost/api/market/listings"));
+    expect(second.headers.get("x-market-listings")).toMatch(/^hit/);
+
+    const filtered = (await (
+      await listingsGet(get("http://localhost/api/market/listings?category=ai"))
+    ).json()) as { listings: Array<{ name: string }> };
+    expect(filtered.listings.map((item) => item.name)).toEqual(["AI 번역 API"]);
+
+    // ?fresh=1 은 캐시를 건너뛰고 저장소를 다시 읽는다(글 쓴 직후 자기 변경 확인용).
+    const fresh = await listingsGet(get("http://localhost/api/market/listings?fresh=1"));
+    expect(fresh.headers.get("x-market-listings")).toBe("miss");
   });
 
   it("남의 목록은 중지할 수 없다", async () => {

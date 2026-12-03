@@ -19,11 +19,13 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import type { ReactNode } from "react";
+import { pageMetadata } from "@/src/lib/site";
 
-export const metadata = {
+export const metadata = pageMetadata({
   title: "아키텍처 — BYOK Router",
   description: "2단 봉투 암호화, 적응형 라우팅, SSRF 가드, 감사 해시 체인의 실제 구현 구조.",
-};
+  path: "/architecture",
+});
 
 function Section({
   id,

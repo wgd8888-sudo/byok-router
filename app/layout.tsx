@@ -2,18 +2,40 @@ import type { Metadata } from "next";
 import type { ReactNode } from "react";
 import { Analytics } from "@vercel/analytics/next";
 import { SiteHeader } from "@/components/site-header";
+import {
+  OG_IMAGE,
+  SITE_DESCRIPTION,
+  SITE_KEYWORDS,
+  SITE_LOCALE,
+  SITE_NAME,
+  SITE_TITLE,
+  SITE_URL,
+  SITE_VERSION,
+} from "@/src/lib/site";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "BYOK Router — 내 API 키를 안전하게 모아 쓰는 곳",
-  description:
-    "AI·지도·공공데이터·검색·커스텀 REST API 키를 한 곳에 암호화해 보관하고, 남은 한도에 따라 자동 라우팅합니다. 팀 공유와 합법적 API 마켓까지. 무료로 시작합니다.",
-  metadataBase: new URL("https://github.com/wgd8888-sudo/byok-router"),
+  metadataBase: new URL(SITE_URL),
+  title: SITE_TITLE,
+  description: SITE_DESCRIPTION,
+  keywords: SITE_KEYWORDS,
+  applicationName: SITE_NAME,
   openGraph: {
-    title: "BYOK Router — 내 API 키를 안전하게 모아 쓰는 곳",
-    description: "Envelope-encrypted BYOK router with adaptive quota failover and one-click kill switch.",
+    title: SITE_TITLE,
+    description: SITE_DESCRIPTION,
     type: "website",
+    siteName: SITE_NAME,
+    locale: SITE_LOCALE,
+    url: "/",
+    images: [OG_IMAGE],
   },
+  twitter: {
+    card: "summary_large_image",
+    title: SITE_TITLE,
+    description: SITE_DESCRIPTION,
+    images: [OG_IMAGE.url],
+  },
+  robots: { index: true, follow: true },
 };
 
 const themeScript = `
@@ -36,7 +58,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
         <footer className="mt-24 border-t border-line">
           <div className="mx-auto flex max-w-6xl flex-col gap-3 px-5 py-10 text-xs text-muted sm:flex-row sm:items-center sm:justify-between">
             <p>
-              BYOK Router <span className="mono">v0.2.0</span> · 무료 인프라(Vercel Hobby + Firebase Spark) · 타사 키
+              BYOK Router <span className="mono">v{SITE_VERSION}</span> · 무료 인프라(Vercel Hobby + Firebase Spark) · 타사 키
               풀링·재판매 없음
             </p>
             <p className="mono">

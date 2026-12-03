@@ -35,6 +35,8 @@ export interface MarketListing {
   creditValueKrw: number;
   /** 하루 무료 호출 수. 넘으면 크레딧 사용으로 집계한다(결제 연동은 하지 않는다). */
   freeDailyLimit: number;
+  /** 지금까지 기록된 호출 수(공개 목록의 '인기' 정렬 기준). */
+  callCount: number;
   docsUrl: string | null;
   supportUrl: string | null;
   /** 후원·어필리에이트 링크 슬롯(무료 원칙: 외부 링크만). */
@@ -102,6 +104,7 @@ function toListing(id: string, data: Record<string, unknown>): MarketListing | n
     creditsPerCall: typeof data.creditsPerCall === "number" ? data.creditsPerCall : 1,
     creditValueKrw: typeof data.creditValueKrw === "number" ? data.creditValueKrw : 10,
     freeDailyLimit: typeof data.freeDailyLimit === "number" ? data.freeDailyLimit : 20,
+    callCount: typeof data.callCount === "number" ? data.callCount : 0,
     docsUrl: typeof data.docsUrl === "string" ? data.docsUrl : null,
     supportUrl: typeof data.supportUrl === "string" ? data.supportUrl : null,
     payoutUrl: typeof data.payoutUrl === "string" ? data.payoutUrl : null,
@@ -169,6 +172,7 @@ export async function createListing(
     creditsPerCall: clampInt(input.creditsPerCall, 0, 1_000, 1),
     creditValueKrw: clampInt(input.creditValueKrw, 0, 10_000, 10),
     freeDailyLimit: clampInt(input.freeDailyLimit, 0, 10_000, 20),
+    callCount: 0,
     docsUrl: input.docsUrl ?? null,
     supportUrl: input.supportUrl ?? null,
     payoutUrl: input.payoutUrl ?? null,
@@ -186,6 +190,7 @@ export async function createListing(
   }
 
   await store.put(MARKET_LISTINGS, id, data);
+  invalidatePublicListings();
   const listing = toListing(id, data);
   if (!listing) return { ok: false, error: "목록을 만들지 못했습니다." };
   return { ok: true, listing };
@@ -206,6 +211,53 @@ export async function listListingsByOwner(ownerId: string, store: DocStore = get
   return all.filter((listing) => listing.ownerId === ownerId);
 }
 
+/** 공개 목록 캐시 유지 시간. 매 요청 Firestore REST(2초 안팎)를 읽지 않기 위한 값이다. */
+export const PUBLIC_LISTINGS_TTL_MS = 30_000;
+
+interface PublicListingsCacheEntry {
+  store: DocStore;
+  at: number;
+  listings: MarketListing[];
+}
+
+// 프로세스(서버리스 인스턴스) 안에서만 쓰는 작은 메모. 저장소가 바뀌면(테스트 초기화 등) 자동으로 비운다.
+let publicListingsCache: PublicListingsCacheEntry | null = null;
+
+/** 목록이 바뀌면(등록·중지·삭제) 다음 읽기가 저장소를 다시 읽도록 캐시를 비운다. */
+export function invalidatePublicListings(): void {
+  publicListingsCache = null;
+}
+
+export interface PublicListingsResult {
+  listings: MarketListing[];
+  /** 이번 응답이 캐시에서 나왔는지. */
+  cached: boolean;
+  /** 캐시된 목록의 나이(ms). 새로 읽었으면 0. */
+  ageMs: number;
+}
+
+/**
+ * 공개 마켓 목록(중지 제외). `ttlMs` 동안 메모리에 담아 두고, 등록·중지·삭제 시 즉시 무효화한다.
+ * 공개 데이터만 담으므로 데이터베이스 키·봉투와는 무관하다.
+ */
+export async function listPublicListings(
+  options: { store?: DocStore; now?: number; ttlMs?: number } = {},
+): Promise<PublicListingsResult> {
+  const store = options.store ?? getDocStore();
+  const now = options.now ?? Date.now();
+  const ttlMs = options.ttlMs ?? PUBLIC_LISTINGS_TTL_MS;
+
+  const hit = publicListingsCache;
+  const ageMs = hit ? now - hit.at : Number.NaN;
+  if (hit && hit.store === store && ageMs >= 0 && ageMs < ttlMs) {
+    return { listings: hit.listings, cached: true, ageMs };
+  }
+
+  const listings = await listListings({ store });
+  publicListingsCache = { store, at: now, listings };
+  return { listings, cached: false, ageMs: 0 };
+}
+
 export async function getListing(id: string, store: DocStore = getDocStore()): Promise<MarketListing | null> {
   const data = await store.get(MARKET_LISTINGS, id);
   if (!data) return null;
@@ -222,6 +274,7 @@ export async function setListingStatus(
   const data = await store.get(MARKET_LISTINGS, id);
   if (!data || data.ownerId !== ownerId) return null;
   const next = await store.patch(MARKET_LISTINGS, id, { status, updatedAt: now });
+  invalidatePublicListings();
   return toListing(id, next);
 }
 
@@ -232,7 +285,9 @@ export async function deleteListing(
 ): Promise<boolean> {
   const data = await store.get(MARKET_LISTINGS, id);
   if (!data || data.ownerId !== ownerId) return false;
-  return store.delete(MARKET_LISTINGS, id);
+  const deleted = await store.delete(MARKET_LISTINGS, id);
+  if (deleted) invalidatePublicListings();
+  return deleted;
 }
 
 /** 목록의 저장된 키를 꺼낸다(호출 직전에만, 응답에 싣지 않음). */
@@ -335,6 +390,16 @@ export async function recordMarketCall(
   }
 
   const creditsCharged = callsToday > listing.freeDailyLimit ? listing.creditsPerCall : 0;
+
+  // 공개 목록의 '인기' 정렬용 누적 호출 수. 통계 집계와 별개이며, 실패해도 호출 결과는 그대로 돌려준다.
+  try {
+    await store.atomicIncrement(MARKET_LISTINGS, listing.id, (current) =>
+      current ? { commit: true, increment: { callCount: 1 } } : { commit: false },
+    );
+  } catch {
+    // 목록이 그새 삭제됐거나 쓰기가 막힌 경우 — 호출 자체는 성공했으므로 무시한다.
+  }
+
   return {
     allowed: true,
     callsToday,

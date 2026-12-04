@@ -11,9 +11,17 @@ import { sealSecret, openSecret, type MasterKey } from "./crypto";
 import { assertCustomBaseUrl } from "./ssrf-guard";
 import type { ApiCategory, CustomTarget } from "./types";
 import { getDocStore, type AtomicDecision, type DocStore } from "./doc-store";
+import {
+  isCallHistoryEntry,
+  MARKET_CALL_HISTORY_LIMIT,
+  MARKET_CALL_HISTORY_MAX_VIEW,
+  normalizeCallHistoryEntry,
+  type MarketCallHistoryEntry,
+} from "./market-history";
 
 export const MARKET_LISTINGS = "marketListings";
 export const MARKET_USAGE = "marketUsage";
+export const MARKET_CALL_HISTORY = "marketCallHistory";
 
 export type ListingAuthMode = "none" | "bearer" | "x-api-key" | "query";
 
@@ -114,9 +122,35 @@ function toListing(id: string, data: Record<string, unknown>): MarketListing | n
   };
 }
 
-/** 응답·화면에 내보내는 형태(소유자 키 봉투 제외). */
-export function publicListing(listing: MarketListing): MarketListing {
-  return { ...listing };
+/**
+ * 공개 응답에 실어도 되는 필드만 담은 형태.
+ *
+ * `ownerId`(Firebase uid)·`authMode`·`headerName`·`queryParam` 같은 호출 구성 메타는
+ * 소유자 전용 응답(`/api/market/listings/mine`)에만 두고, 공개 목록에는 싣지 않는다.
+ * 필드를 지우는 방식이 아니라 **허용 목록을 적는 방식**이라 나중에 필드가 늘어도 자동으로 새지 않는다.
+ */
+export type PublicListing = Omit<MarketListing, "ownerId" | "authMode" | "headerName" | "queryParam">;
+
+export function publicListing(listing: MarketListing): PublicListing {
+  return {
+    id: listing.id,
+    ownerLabel: listing.ownerLabel,
+    name: listing.name,
+    description: listing.description,
+    category: listing.category,
+    endpointUrl: listing.endpointUrl,
+    method: listing.method,
+    creditsPerCall: listing.creditsPerCall,
+    creditValueKrw: listing.creditValueKrw,
+    freeDailyLimit: listing.freeDailyLimit,
+    callCount: listing.callCount,
+    docsUrl: listing.docsUrl,
+    supportUrl: listing.supportUrl,
+    payoutUrl: listing.payoutUrl,
+    status: listing.status,
+    createdAt: listing.createdAt,
+    updatedAt: listing.updatedAt,
+  };
 }
 
 export async function createListing(
@@ -217,7 +251,7 @@ export const PUBLIC_LISTINGS_TTL_MS = 30_000;
 interface PublicListingsCacheEntry {
   store: DocStore;
   at: number;
-  listings: MarketListing[];
+  listings: PublicListing[];
 }
 
 // 프로세스(서버리스 인스턴스) 안에서만 쓰는 작은 메모. 저장소가 바뀌면(테스트 초기화 등) 자동으로 비운다.
@@ -229,7 +263,7 @@ export function invalidatePublicListings(): void {
 }
 
 export interface PublicListingsResult {
-  listings: MarketListing[];
+  listings: PublicListing[];
   /** 이번 응답이 캐시에서 나왔는지. */
   cached: boolean;
   /** 캐시된 목록의 나이(ms). 새로 읽었으면 0. */
@@ -238,7 +272,7 @@ export interface PublicListingsResult {
 
 /**
  * 공개 마켓 목록(중지 제외). `ttlMs` 동안 메모리에 담아 두고, 등록·중지·삭제 시 즉시 무효화한다.
- * 공개 데이터만 담으므로 데이터베이스 키·봉투와는 무관하다.
+ * 캐시에도 공개 필드만 담는다 — 내부 메타가 실수로 응답에 섞일 자리를 없앤다.
  */
 export async function listPublicListings(
   options: { store?: DocStore; now?: number; ttlMs?: number } = {},
@@ -253,7 +287,7 @@ export async function listPublicListings(
     return { listings: hit.listings, cached: true, ageMs };
   }
 
-  const listings = await listListings({ store });
+  const listings = (await listListings({ store })).map(publicListing);
   publicListingsCache = { store, at: now, listings };
   return { listings, cached: false, ageMs: 0 };
 }
@@ -407,6 +441,55 @@ export async function recordMarketCall(
     creditsCharged,
     dayKey: day,
   };
+}
+
+function historyDocId(callerId: string): string {
+  // 호출자 uid 가 문서 ID 에 그대로 드러나지 않도록 해시한다(내 기록 조회는 같은 계산으로만 닿는다).
+  const hashed = createHash("sha256").update(callerId, "utf8").digest("hex").slice(0, 24);
+  return `hist_${hashed}`;
+}
+
+/**
+ * 호출자별 최근 호출 기록을 남긴다.
+ *
+ * 이력에는 `listingId`·목록 이름·메서드·경로·응답 상태·무료 여부·크레딧·시각만 들어간다.
+ * 호출 본문·쿼리·API 키·비밀값은 함수 인자에도, 저장 문서에도 없다. 저장이 실패해도 호출 결과는 막지 않는다.
+ */
+export async function recordMarketCallHistory(
+  callerId: string,
+  entry: MarketCallHistoryEntry,
+  store: DocStore = getDocStore(),
+): Promise<void> {
+  const record = normalizeCallHistoryEntry(entry);
+  try {
+    await store.atomicIncrement(MARKET_CALL_HISTORY, historyDocId(callerId), (current) => {
+      const previous = Array.isArray(current?.entries) ? current.entries.filter(isCallHistoryEntry) : [];
+      return {
+        commit: true,
+        set: { entries: [record, ...previous].slice(0, MARKET_CALL_HISTORY_LIMIT), updatedAt: record.calledAt },
+      };
+    });
+  } catch {
+    // 이력은 부가 기능이다. 저장이 막혀도 호출 응답은 그대로 돌려준다.
+  }
+}
+
+/** 내 최근 호출 기록(최신순). 호출자마다 문서 ID 가 달라 남의 기록은 읽히지 않는다. */
+export async function listMarketCallHistory(
+  callerId: string,
+  options: { store?: DocStore; limit?: number } = {},
+): Promise<MarketCallHistoryEntry[]> {
+  const store = options.store ?? getDocStore();
+  const requested = options.limit ?? MARKET_CALL_HISTORY_LIMIT;
+  const limit = Math.max(
+    1,
+    Math.min(MARKET_CALL_HISTORY_MAX_VIEW, Number.isFinite(requested) ? Math.round(requested) : MARKET_CALL_HISTORY_LIMIT),
+  );
+  const data = await store.get(MARKET_CALL_HISTORY, historyDocId(callerId));
+  const entries = Array.isArray(data?.entries)
+    ? data.entries.filter(isCallHistoryEntry).map(normalizeCallHistoryEntry)
+    : [];
+  return entries.sort((a, b) => b.calledAt - a.calledAt).slice(0, limit);
 }
 
 export interface ListingStats {

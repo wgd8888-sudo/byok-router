@@ -59,6 +59,7 @@ export async function GET(): Promise<Response> {
         "/api/v1/share/:code",
         "/api/market/listings (POST)",
         "/api/market/listings/mine",
+        "/api/market/history",
         "/api/v1/market/:id/call",
       ],
       note: auth.locked
@@ -81,7 +82,7 @@ export async function GET(): Promise<Response> {
       memberAuth: "firebase-id-token (RS256 via public x509)",
       tenantIsolation: "ownerId-scoped slot repository",
       sharing: "invite code + per-day cap + expiry + category scope",
-      market: "credits + free daily limit, no payment collection; in-app call console (/market)",
+      market: "credits + free daily limit, no payment collection; in-app call console (/market); per-caller call history (no body/keys)",
     },
     providers: PROVIDER_LIST.map((provider) => ({
       id: provider.id,

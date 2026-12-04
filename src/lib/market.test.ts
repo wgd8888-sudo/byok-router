@@ -7,16 +7,21 @@ import {
   deleteListing,
   estimateRevenueKrw,
   getListing,
+  listMarketCallHistory,
   listListings,
   listListingsByOwner,
   listPublicListings,
   invalidatePublicListings,
   listingSecret,
   listingStats,
+  MARKET_CALL_HISTORY,
+  publicListing,
   recordMarketCall,
+  recordMarketCallHistory,
   setListingStatus,
   type MarketListing,
 } from "./market";
+import { MARKET_CALL_HISTORY_LIMIT, type MarketCallHistoryEntry } from "./market-history";
 
 const NOW = Date.UTC(2026, 10, 30, 3, 0, 0);
 const KEK = resolveMasterKey({ BYOK_MASTER_KEY: Buffer.alloc(32, 7).toString("base64") } as unknown as NodeJS.ProcessEnv);
@@ -281,5 +286,142 @@ describe("public listings cache", () => {
 
     const snapshot = await listPublicListings({ store: counted, now: NOW, ttlMs: 30_000 });
     expect(snapshot.listings[0]).toMatchObject({ id: created.listing.id, callCount: 2 });
+  });
+});
+
+describe("public listing redaction", () => {
+  it("공개 직렬화에는 내부 메타(ownerId·authMode·headerName·queryParam)가 없다", async () => {
+    const created = await createListing(baseInput({ authMode: "x-api-key", headerName: "x-custom-key" }), {
+      store,
+      kek: KEK,
+      now: NOW,
+    });
+    if (!created.ok) throw new Error("listing failed");
+
+    const pub = publicListing(created.listing);
+    expect(pub).toMatchObject({
+      id: created.listing.id,
+      name: "우리 회사 날씨 API",
+      category: "public-data",
+      method: "GET",
+      freeDailyLimit: 2,
+      creditsPerCall: 2,
+      callCount: 0,
+      supportUrl: null,
+    });
+    for (const key of ["ownerId", "authMode", "headerName", "queryParam", "keyEnvelope"]) {
+      expect(key in pub).toBe(false);
+    }
+    expect(JSON.stringify(pub)).not.toContain("u_owner");
+
+    // 소유자용 객체에는 그대로 남는다(내 목록·중지 화면이 쓴다).
+    expect(created.listing).toMatchObject({ ownerId: "u_owner", authMode: "x-api-key", headerName: "x-custom-key" });
+  });
+
+  it("공개 목록 캐시도 공개 필드만 담는다", async () => {
+    await createListing(baseInput({ authMode: "query", queryParam: "token" }), { store, kek: KEK, now: NOW });
+    const { listings } = await listPublicListings({ store, now: NOW, ttlMs: 30_000 });
+    expect(listings).toHaveLength(1);
+    expect(listings[0]).toMatchObject({ name: "우리 회사 날씨 API", freeDailyLimit: 2 });
+    for (const key of ["ownerId", "authMode", "headerName", "queryParam"]) {
+      expect(key in listings[0]).toBe(false);
+    }
+    expect(JSON.stringify(listings)).not.toContain("u_owner");
+    // 중지한 목록은 소유자에게만 보인다.
+    const paused = await createListing(baseInput({ name: "중지할 API" }), { store, kek: KEK, now: NOW });
+    if (!paused.ok) throw new Error("listing failed");
+    await setListingStatus("u_owner", paused.listing.id, "paused", store, NOW);
+    expect((await listPublicListings({ store, now: NOW + 1, ttlMs: 30_000 })).listings.map((item) => item.name)).toEqual([
+      "우리 회사 날씨 API",
+    ]);
+    expect(await listListingsByOwner("u_owner", store)).toHaveLength(2);
+  });
+});
+
+describe("market call history", () => {
+  function historyEntry(overrides: Partial<MarketCallHistoryEntry> = {}): MarketCallHistoryEntry {
+    return {
+      listingId: "lst_abcdef12",
+      listingName: "우리 날씨 API",
+      method: "GET",
+      path: "/today",
+      status: 200,
+      usedFree: true,
+      creditsCharged: 0,
+      calledAt: NOW,
+      ...overrides,
+    };
+  }
+
+  it("최근 기록을 최신순으로 돌려준다", async () => {
+    await recordMarketCallHistory("u_caller", historyEntry({ calledAt: NOW - 1_000, path: "/old" }), store);
+    await recordMarketCallHistory("u_caller", historyEntry({ calledAt: NOW, path: "/today" }), store);
+
+    const entries = await listMarketCallHistory("u_caller", { store });
+    expect(entries.map((entry) => entry.path)).toEqual(["/today", "/old"]);
+  });
+
+  it("호출자마다 자기 기록만 본다", async () => {
+    await recordMarketCallHistory("u_alice", historyEntry({ path: "/alice" }), store);
+    await recordMarketCallHistory("u_bob", historyEntry({ path: "/bob" }), store);
+
+    expect((await listMarketCallHistory("u_alice", { store })).map((entry) => entry.path)).toEqual(["/alice"]);
+    expect((await listMarketCallHistory("u_bob", { store })).map((entry) => entry.path)).toEqual(["/bob"]);
+    expect(await listMarketCallHistory("u_carol", { store })).toEqual([]);
+  });
+
+  it(`최근 ${MARKET_CALL_HISTORY_LIMIT}건만 남긴다`, async () => {
+    for (let index = 0; index < MARKET_CALL_HISTORY_LIMIT + 5; index += 1) {
+      await recordMarketCallHistory("u_burst", historyEntry({ calledAt: NOW + index, path: `/p${index}` }), store);
+    }
+
+    const entries = await listMarketCallHistory("u_burst", { store });
+    expect(entries).toHaveLength(MARKET_CALL_HISTORY_LIMIT);
+    expect(entries[0].path).toBe(`/p${MARKET_CALL_HISTORY_LIMIT + 4}`);
+    expect(entries.some((entry) => entry.path === "/p4")).toBe(false);
+    // 조회 개수는 1~50 으로 다듬는다.
+    expect(await listMarketCallHistory("u_burst", { store, limit: 0 })).toHaveLength(1);
+    expect(await listMarketCallHistory("u_burst", { store, limit: 999 })).toHaveLength(MARKET_CALL_HISTORY_LIMIT);
+  });
+
+  it("저장 문서에는 본문·키가 들어갈 자리가 없다", async () => {
+    await recordMarketCallHistory(
+      "u_caller",
+      historyEntry({ listingName: "비밀 목록", path: "/search?q=secret" }),
+      store,
+    );
+    const docs = await store.list(MARKET_CALL_HISTORY, 10);
+    expect(docs).toHaveLength(1);
+    expect(Object.keys(docs[0].data).sort()).toEqual(["entries", "updatedAt"]);
+    const stored = (docs[0].data.entries as Array<Record<string, unknown>>)[0];
+    expect(Object.keys(stored).sort()).toEqual([
+      "calledAt",
+      "creditsCharged",
+      "listingId",
+      "listingName",
+      "method",
+      "path",
+      "status",
+      "usedFree",
+    ]);
+    // 문서 ID 도 호출자 uid 를 그대로 드러내지 않는다.
+    expect(docs[0].id).toMatch(/^hist_[a-f0-9]{24}$/);
+    expect(docs[0].id).not.toContain("u_caller");
+  });
+
+  it("저장이 실패해도 호출 결과를 막지 않는다", async () => {
+    const failing: DocStore = {
+      kind: "memory",
+      get: (collection, id) => store.get(collection, id),
+      put: (collection, id, data) => store.put(collection, id, data),
+      patch: (collection, id, partial) => store.patch(collection, id, partial),
+      delete: (collection, id) => store.delete(collection, id),
+      list: (collection, limit) => store.list(collection, limit),
+      atomicIncrement: async () => {
+        throw new Error("저장소 장애");
+      },
+    };
+    await expect(recordMarketCallHistory("u_caller", historyEntry(), failing)).resolves.toBeUndefined();
+    expect(await listMarketCallHistory("u_caller", { store: failing })).toEqual([]);
   });
 });

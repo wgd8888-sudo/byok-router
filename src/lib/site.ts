@@ -8,7 +8,7 @@ import type { Metadata } from "next";
 
 export const SITE_URL = "https://byok-router.vercel.app";
 export const SITE_NAME = "BYOK Router";
-export const SITE_VERSION = "0.2.3";
+export const SITE_VERSION = "0.2.4";
 export const SITE_LOCALE = "ko_KR";
 
 export const SITE_TITLE = "BYOK Router — 내 API 키를 안전하게 모아 쓰는 곳";

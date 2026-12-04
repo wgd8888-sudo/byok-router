@@ -4,6 +4,7 @@ import { CircleAlert, LoaderCircle, Play, Plus, RefreshCw, ShoppingBag, Square }
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { FormEvent } from "react";
 import { MarketCallPanel } from "@/components/market-call-panel";
+import { MarketHistoryPanel } from "@/components/market-history-panel";
 import {
   countByCategory,
   DEFAULT_MARKET_FILTER,
@@ -64,6 +65,7 @@ export function MarketBoard() {
   const [payoutUrl, setPayoutUrl] = useState("");
   const [busy, setBusy] = useState(false);
   const [openCallId, setOpenCallId] = useState<string | null>(null);
+  const [historyRevision, setHistoryRevision] = useState(0);
   const [filter, setFilter] = useState<MarketFilter>(DEFAULT_MARKET_FILTER);
 
   const load = useCallback(async (fresh = false) => {
@@ -283,7 +285,13 @@ export function MarketBoard() {
                     {openCallId === listing.id ? "닫기" : "호출 시험"}
                   </button>
                 </div>
-                {openCallId === listing.id ? <MarketCallPanel listing={listing} signedIn={signedIn} /> : null}
+                {openCallId === listing.id ? (
+                  <MarketCallPanel
+                    listing={listing}
+                    onCalled={() => setHistoryRevision((current) => current + 1)}
+                    signedIn={signedIn}
+                  />
+                ) : null}
               </article>
             ))
           )}
@@ -376,6 +384,8 @@ export function MarketBoard() {
               </ul>
             )}
           </div>
+
+          <MarketHistoryPanel revision={historyRevision} signedIn={signedIn} />
         </div>
       </div>
     </div>

@@ -5,11 +5,14 @@ import { POST as redeemPost } from "@/app/api/share/redeem/route";
 import { POST as sharedProxyPost } from "@/app/api/v1/share/[code]/route";
 import { GET as listingsGet, POST as listingsPost } from "@/app/api/market/listings/route";
 import { GET as mineGet } from "@/app/api/market/listings/mine/route";
+import { GET as historyGet } from "@/app/api/market/history/route";
 import { PATCH as listingPatch } from "@/app/api/market/listings/[id]/route";
 import { POST as marketCallPost } from "@/app/api/v1/market/[id]/call/route";
 import { POST as slotsPost } from "@/app/api/slots/route";
 import { resetAudit } from "@/src/lib/audit";
 import { resetDocStoreForTests } from "@/src/lib/doc-store";
+import { recordMarketCallHistory } from "@/src/lib/market";
+import type { MarketCallHistoryEntry } from "@/src/lib/market-history";
 import { resetRepositoryForTests } from "@/src/lib/repository";
 import { issueUserSession } from "@/src/lib/session-user";
 
@@ -372,5 +375,178 @@ describe("market api", () => {
       { params: Promise.resolve({ id: "not-a-listing" }) },
     );
     expect(response.status).toBe(400);
+  });
+});
+
+describe("market public output", () => {
+  const listingBody = {
+    name: "우리 날씨 API",
+    description: "동네 날씨",
+    category: "public-data",
+    endpointUrl: "https://api.example.com/weather",
+    creditsPerCall: 2,
+    freeDailyLimit: 3,
+  };
+
+  it("공개 목록은 내부 메타를 싣지 않고, 내 목록에는 남긴다", async () => {
+    const created = await listingsPost(
+      post(
+        "http://localhost/api/market/listings",
+        { ...listingBody, authMode: "x-api-key", headerName: "x-custom-key" },
+        cookieFor("alice"),
+      ),
+    );
+    expect(created.status).toBe(201);
+
+    const list = (await (await listingsGet(get("http://localhost/api/market/listings"))).json()) as {
+      listings: Array<Record<string, unknown>>;
+    };
+    expect(list.listings).toHaveLength(1);
+    // 호출 시험 패널·카드가 쓰는 공개 필드는 그대로 있다.
+    expect(list.listings[0]).toMatchObject({
+      name: "우리 날씨 API",
+      description: "동네 날씨",
+      category: "public-data",
+      method: "GET",
+      freeDailyLimit: 3,
+      creditsPerCall: 2,
+      callCount: 0,
+    });
+    for (const key of ["ownerId", "authMode", "headerName", "queryParam", "keyEnvelope"]) {
+      expect(key in list.listings[0]).toBe(false);
+    }
+    expect(JSON.stringify(list)).not.toContain("u_alice");
+
+    const mine = (await (await mineGet(get("http://localhost/api/market/listings/mine", cookieFor("alice")))).json()) as {
+      listings: Array<Record<string, unknown>>;
+    };
+    expect(mine.listings[0]).toMatchObject({ ownerId: "u_alice", authMode: "x-api-key", headerName: "x-custom-key" });
+  });
+});
+
+describe("market call history api", () => {
+  const listingBody = {
+    name: "내 날씨 API",
+    description: "동네 날씨",
+    category: "public-data",
+    endpointUrl: "https://api.example.com/weather",
+    creditsPerCall: 2,
+    freeDailyLimit: 3,
+  };
+
+  function historyEntry(overrides: Partial<MarketCallHistoryEntry> = {}): MarketCallHistoryEntry {
+    return {
+      listingId: "lst_abcdef12",
+      listingName: "내 날씨 API",
+      method: "GET",
+      path: "/today",
+      status: 200,
+      usedFree: true,
+      creditsCharged: 0,
+      calledAt: Date.now(),
+      ...overrides,
+    };
+  }
+
+  it("기록은 로그인해야 볼 수 있다", async () => {
+    const response = await historyGet(get("http://localhost/api/market/history"));
+    expect(response.status).toBe(401);
+  });
+
+  it("내 기록만 최신순으로 오고 limit 이 다듬어진다", async () => {
+    await recordMarketCallHistory("u_alice", historyEntry({ path: "/first", calledAt: Date.now() - 1_000 }));
+    await recordMarketCallHistory("u_alice", historyEntry({ path: "/second", calledAt: Date.now() }));
+    await recordMarketCallHistory("u_bob", historyEntry({ path: "/bob" }));
+
+    const alice = (await (
+      await historyGet(get("http://localhost/api/market/history?limit=10", cookieFor("alice")))
+    ).json()) as { entries: Array<{ path: string }>; limit: number };
+    expect(alice.entries.map((entry) => entry.path)).toEqual(["/second", "/first"]);
+    expect(alice.limit).toBe(10);
+
+    const limited = (await (
+      await historyGet(get("http://localhost/api/market/history?limit=0", cookieFor("alice")))
+    ).json()) as { entries: unknown[] };
+    expect(limited.entries).toHaveLength(1);
+
+    const bob = (await (await historyGet(get("http://localhost/api/market/history", cookieFor("bob")))).json()) as {
+      entries: Array<{ path: string }>;
+    };
+    expect(bob.entries.map((entry) => entry.path)).toEqual(["/bob"]);
+  });
+
+  it("호출 시험 성공이 내 최근 기록에 남는다", async () => {
+    const created = (await (
+      await listingsPost(
+        // 공인 IP 리터럴이라 DNS 조회 없이 SSRF 가드를 통과한다(업스트림 fetch 는 아래에서 대체).
+        post(
+          "http://localhost/api/market/listings",
+          { ...listingBody, endpointUrl: "https://93.184.216.34/api" },
+          cookieFor("alice"),
+        ),
+      )
+    ).json()) as { listing: { id: string } };
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ hello: "world" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })) as typeof fetch;
+    try {
+      const response = await marketCallPost(
+        post(`http://localhost/api/v1/market/${created.listing.id}/call`, { path: "/today" }, cookieFor("alice")),
+        { params: Promise.resolve({ id: created.listing.id }) },
+      );
+      expect(response.status).toBe(200);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    const history = (await (
+      await historyGet(get("http://localhost/api/market/history", cookieFor("alice")))
+    ).json()) as { entries: Array<Record<string, unknown>> };
+    expect(history.entries[0]).toMatchObject({
+      listingId: created.listing.id,
+      listingName: "내 날씨 API",
+      method: "GET",
+      path: "/today",
+      status: 200,
+      usedFree: true,
+      creditsCharged: 0,
+    });
+    // 기록에는 응답 본문이 남지 않는다.
+    expect(JSON.stringify(history)).not.toContain("hello");
+  });
+
+  it("업스트림 실패도 상태 0 으로 기록된다", async () => {
+    const created = (await (
+      await listingsPost(
+        post(
+          "http://localhost/api/market/listings",
+          { ...listingBody, endpointUrl: "https://93.184.216.34/api" },
+          cookieFor("alice"),
+        ),
+      )
+    ).json()) as { listing: { id: string } };
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      throw new Error("network down");
+    }) as typeof fetch;
+    try {
+      const response = await marketCallPost(
+        post(`http://localhost/api/v1/market/${created.listing.id}/call`, { path: "/down" }, cookieFor("alice")),
+        { params: Promise.resolve({ id: created.listing.id }) },
+      );
+      expect(response.status).toBe(504);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    const history = (await (
+      await historyGet(get("http://localhost/api/market/history", cookieFor("alice")))
+    ).json()) as { entries: Array<Record<string, unknown>> };
+    expect(history.entries[0]).toMatchObject({ path: "/down", status: 0, usedFree: false, creditsCharged: 0 });
   });
 });

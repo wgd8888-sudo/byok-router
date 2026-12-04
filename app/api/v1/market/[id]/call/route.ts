@@ -1,5 +1,11 @@
 import { jsonError, jsonOk, readJsonBody } from "@/src/lib/http";
-import { buildMarketUrl, getListing, listingSecret, recordMarketCall } from "@/src/lib/market";
+import {
+  buildMarketUrl,
+  getListing,
+  listingSecret,
+  recordMarketCall,
+  recordMarketCallHistory,
+} from "@/src/lib/market";
 import { getRuntime } from "@/src/lib/runtime";
 import { requirePrincipal } from "@/src/lib/session-user";
 import { assertPublicResolution, SsrfError } from "@/src/lib/ssrf-guard";
@@ -16,6 +22,7 @@ const TIMEOUT_MS = 15_000;
  *
  * 마켓에 올라온 API 를 대신 호출한다. https·공인 호스트만, 리다이렉트 없이, 15초 제한.
  * 무료 한도 뒤에는 크레딧으로 집계되며 결제는 일어나지 않는다(표시·지표용).
+ * 호출 결과는 호출자별 최근 이력에 남긴다(본문·키는 저장하지 않는다).
  */
 export async function POST(request: Request, context: RouteContext): Promise<Response> {
   const guard = requirePrincipal(request);
@@ -36,13 +43,17 @@ export async function POST(request: Request, context: RouteContext): Promise<Res
   if (!body.ok) return body.response;
   const payload = (body.value ?? {}) as Record<string, unknown>;
 
+  const path = typeof payload.path === "string" ? payload.path : "";
+  const historyBase = {
+    listingId: listing.id,
+    listingName: listing.name,
+    method: listing.method,
+    path,
+  } as const;
+
   let url: URL;
   try {
-    url = buildMarketUrl(
-      listing,
-      typeof payload.path === "string" ? payload.path : "",
-      typeof payload.query === "string" ? payload.query : "",
-    );
+    url = buildMarketUrl(listing, path, typeof payload.query === "string" ? payload.query : "");
     await assertPublicResolution(url.hostname);
   } catch (error) {
     const message = error instanceof SsrfError ? error.message : "허용되지 않은 주소입니다.";
@@ -68,8 +79,10 @@ export async function POST(request: Request, context: RouteContext): Promise<Res
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  let response: Response;
   try {
-    const response = await fetch(url.toString(), {
+    // 업스트림 요청만 try 로 좁힌다 — 집계·이력 저장 실패가 504 로 둔갑하지 않게.
+    response = await fetch(url.toString(), {
       method: listing.method,
       headers,
       body: requestBody,
@@ -77,25 +90,41 @@ export async function POST(request: Request, context: RouteContext): Promise<Res
       signal: controller.signal,
       cache: "no-store",
     });
-    const text = await response.text();
-    const usage = await recordMarketCall(listing, guard.principal.ownerId);
-    let parsed: unknown = null;
-    try {
-      parsed = text ? JSON.parse(text) : null;
-    } catch {
-      parsed = { raw: text.slice(0, 2_000) };
-    }
-    return jsonOk({
-      ok: response.status >= 200 && response.status < 300,
-      status: response.status,
-      listingId: listing.id,
-      creditsPerCall: listing.creditsPerCall,
-      usage,
-      response: parsed,
-    });
   } catch {
+    await recordMarketCallHistory(guard.principal.ownerId, {
+      ...historyBase,
+      status: 0,
+      usedFree: false,
+      creditsCharged: 0,
+      calledAt: Date.now(),
+    });
     return jsonError(504, "market_upstream_failed", "대상 API 가 응답하지 않았습니다. 잠시 후 다시 시도하세요.");
   } finally {
     clearTimeout(timer);
   }
+
+  const text = await response.text();
+  const usage = await recordMarketCall(listing, guard.principal.ownerId);
+  await recordMarketCallHistory(guard.principal.ownerId, {
+    ...historyBase,
+    status: response.status,
+    usedFree: usage.callsToday <= listing.freeDailyLimit,
+    creditsCharged: usage.creditsCharged,
+    calledAt: Date.now(),
+  });
+
+  let parsed: unknown = null;
+  try {
+    parsed = text ? JSON.parse(text) : null;
+  } catch {
+    parsed = { raw: text.slice(0, 2_000) };
+  }
+  return jsonOk({
+    ok: response.status >= 200 && response.status < 300,
+    status: response.status,
+    listingId: listing.id,
+    creditsPerCall: listing.creditsPerCall,
+    usage,
+    response: parsed,
+  });
 }

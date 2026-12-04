@@ -36,7 +36,16 @@ interface CallResult {
  * `/market` 목록에서 API 를 바로 시험 호출하는 패널.
  * 서버의 `POST /api/v1/market/{id}/call` 을 그대로 쓰고, 응답 상태·본문·무료 잔여를 보여 준다.
  */
-export function MarketCallPanel({ listing, signedIn }: { listing: CallableListing; signedIn: boolean | null }) {
+export function MarketCallPanel({
+  listing,
+  signedIn,
+  onCalled,
+}: {
+  listing: CallableListing;
+  signedIn: boolean | null;
+  /** 호출이 끝난 뒤(성공·실패 모두) 기록 패널을 새로 읽게 한다. */
+  onCalled?: () => void;
+}) {
   const [path, setPath] = useState("");
   const [query, setQuery] = useState("");
   const [bodyText, setBodyText] = useState("");
@@ -103,6 +112,7 @@ export function MarketCallPanel({ listing, signedIn }: { listing: CallableListin
       setResult({ status: 0, ok: false, body: "(응답 없음)", usageText: null, message: "네트워크 오류로 호출하지 못했습니다." });
     } finally {
       setBusy(false);
+      onCalled?.();
     }
   }
 

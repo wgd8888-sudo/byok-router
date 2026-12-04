@@ -298,6 +298,8 @@ export function MarketBoard() {
         </section>
 
         <div className="space-y-4">
+          {signedIn ? <MarketHistoryPanel revision={historyRevision} signedIn={signedIn} /> : null}
+
           <form className="rounded-3xl border border-line bg-panel p-5" onSubmit={create}>
             <h2 className="flex items-center gap-2 text-sm font-semibold">
               <Plus className="h-4 w-4 text-accent" /> 내 API 올리기
@@ -384,8 +386,6 @@ export function MarketBoard() {
               </ul>
             )}
           </div>
-
-          <MarketHistoryPanel revision={historyRevision} signedIn={signedIn} />
         </div>
       </div>
     </div>

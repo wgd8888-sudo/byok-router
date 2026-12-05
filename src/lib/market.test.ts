@@ -3,6 +3,7 @@ import { resolveMasterKey } from "./crypto";
 import { MemoryDocStore, type DocStore } from "./doc-store";
 import {
   buildMarketUrl,
+  clearMarketCallHistory,
   createListing,
   deleteListing,
   estimateRevenueKrw,
@@ -423,5 +424,48 @@ describe("market call history", () => {
     };
     await expect(recordMarketCallHistory("u_caller", historyEntry(), failing)).resolves.toBeUndefined();
     expect(await listMarketCallHistory("u_caller", { store: failing })).toEqual([]);
+  });
+
+  it("기록을 비우면 내 기록만 비고 남의 기록은 남는다", async () => {
+    await recordMarketCallHistory("u_alice", historyEntry({ path: "/alice" }), store);
+    await recordMarketCallHistory("u_bob", historyEntry({ path: "/bob" }), store);
+
+    expect(await clearMarketCallHistory("u_alice", store, NOW)).toBe(true);
+    expect(await listMarketCallHistory("u_alice", { store })).toEqual([]);
+    expect((await listMarketCallHistory("u_bob", { store })).map((entry) => entry.path)).toEqual(["/bob"]);
+
+    // 비운 뒤 새 호출은 같은 문서에 다시 쓰인다.
+    await recordMarketCallHistory("u_alice", historyEntry({ path: "/after-clear", calledAt: NOW + 5 }), store);
+    expect((await listMarketCallHistory("u_alice", { store })).map((entry) => entry.path)).toEqual(["/after-clear"]);
+  });
+
+  it("기록이 없어도 비우기는 성공으로 끝난다", async () => {
+    expect(await clearMarketCallHistory("u_never_called", store, NOW)).toBe(true);
+    expect(await listMarketCallHistory("u_never_called", { store })).toEqual([]);
+    // 문서에는 기록 항목만 비고 비밀값·본문 자리가 생기지 않는다.
+    const docs = await store.list(MARKET_CALL_HISTORY, 10);
+    expect(docs).toHaveLength(1);
+    expect(Object.keys(docs[0].data).sort()).toEqual(["entries", "updatedAt"]);
+  });
+
+  it("저장소가 거부하면 비우기는 false 를 돌려준다", async () => {
+    const failing: DocStore = {
+      kind: "memory",
+      get: (collection, id) => store.get(collection, id),
+      put: async () => {
+        throw new Error("저장소 장애");
+      },
+      patch: async () => {
+        throw new Error("저장소 장애");
+      },
+      delete: async () => {
+        throw new Error("저장소 장애");
+      },
+      list: (collection, limit) => store.list(collection, limit),
+      atomicIncrement: async () => {
+        throw new Error("저장소 장애");
+      },
+    };
+    expect(await clearMarketCallHistory("u_caller", failing, NOW)).toBe(false);
   });
 });

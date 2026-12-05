@@ -5,7 +5,7 @@ import { POST as redeemPost } from "@/app/api/share/redeem/route";
 import { POST as sharedProxyPost } from "@/app/api/v1/share/[code]/route";
 import { GET as listingsGet, POST as listingsPost } from "@/app/api/market/listings/route";
 import { GET as mineGet } from "@/app/api/market/listings/mine/route";
-import { GET as historyGet } from "@/app/api/market/history/route";
+import { DELETE as historyDelete, GET as historyGet } from "@/app/api/market/history/route";
 import { PATCH as listingPatch } from "@/app/api/market/listings/[id]/route";
 import { POST as marketCallPost } from "@/app/api/v1/market/[id]/call/route";
 import { POST as slotsPost } from "@/app/api/slots/route";
@@ -451,6 +451,44 @@ describe("market call history api", () => {
   it("기록은 로그인해야 볼 수 있다", async () => {
     const response = await historyGet(get("http://localhost/api/market/history"));
     expect(response.status).toBe(401);
+  });
+
+  it("기록 비우기는 로그인이 필요하다", async () => {
+    const response = await historyDelete(new Request("http://localhost/api/market/history", { method: "DELETE" }));
+    expect(response.status).toBe(401);
+  });
+
+  it("기록 비우기는 내 기록만 지운다", async () => {
+    await recordMarketCallHistory("u_alice", historyEntry({ path: "/alice" }));
+    await recordMarketCallHistory("u_bob", historyEntry({ path: "/bob" }));
+
+    const cleared = await historyDelete(
+      new Request("http://localhost/api/market/history", {
+        method: "DELETE",
+        headers: { cookie: cookieFor("alice") },
+      }),
+    );
+    expect(cleared.status).toBe(200);
+    const payload = (await cleared.json()) as { ok: boolean; cleared: boolean; total: number };
+    expect(payload).toMatchObject({ ok: true, cleared: true, total: 0 });
+
+    const alice = (await (
+      await historyGet(get("http://localhost/api/market/history", cookieFor("alice")))
+    ).json()) as { entries: unknown[]; total: number };
+    expect(alice.entries).toEqual([]);
+    expect(alice.total).toBe(0);
+
+    const bob = (await (await historyGet(get("http://localhost/api/market/history", cookieFor("bob")))).json()) as {
+      entries: Array<{ path: string }>;
+    };
+    expect(bob.entries.map((entry) => entry.path)).toEqual(["/bob"]);
+
+    // 비운 뒤 시험 호출이 다시 기록된다.
+    await recordMarketCallHistory("u_alice", historyEntry({ path: "/again", calledAt: Date.now() + 1000 }));
+    const again = (await (
+      await historyGet(get("http://localhost/api/market/history", cookieFor("alice")))
+    ).json()) as { entries: Array<{ path: string }> };
+    expect(again.entries.map((entry) => entry.path)).toEqual(["/again"]);
   });
 
   it("내 기록만 최신순으로 오고 limit 이 다듬어진다", async () => {

@@ -12,7 +12,10 @@ import {
   loadInviteByCode,
   peekShareUsage,
   redeemShareInvite,
+  recordShareUsageDaily,
   revokeShareInvite,
+  SHARE_USAGE,
+  SHARE_USAGE_DAILY,
   shareUsageToday,
 } from "./sharing";
 
@@ -234,5 +237,95 @@ describe("invite usage summary", () => {
     };
     const totals = await shareUsageToday([{ id: "inv_x", perDayCalls: 4 }], broken, NOW);
     expect(totals.get("inv_x")).toMatchObject({ used: 0, remaining: 4 });
+  });
+
+  it("일별 집계로 500건 창 밖의 사용량도 오늘 합계에 들어온다", async () => {
+    const { invite } = await makeInvite();
+    const day = new Date(NOW).toISOString().slice(0, 10);
+    // 다른 날 문서 600건을 먼저 쌓아 500건 창을 채운다. 예전 방식이면 오늘 기록이 창 밖으로 밀려 0 이 된다.
+    for (let index = 0; index < 600; index += 1) {
+      await store.put(SHARE_USAGE, `pad_${index}`, { inviteId: "inv_pad", dayKey: "2026-01-01", calls: 1 });
+    }
+    await consumeShareUsage(invite.id, "u_a", 5, store, NOW);
+    await consumeShareUsage(invite.id, "u_a", 5, store, NOW);
+    await consumeShareUsage(invite.id, "u_b", 5, store, NOW);
+
+    const totals = await shareUsageToday([{ id: invite.id, perDayCalls: 5 }], store, NOW);
+    expect(totals.get(invite.id)).toMatchObject({ used: 3, remaining: 2, callers: 2, dayKey: day });
+  });
+
+  it("일별 집계는 초대·날짜 단위로 호출 수와 서로 다른 호출자 수를 남긴다", async () => {
+    const { invite } = await makeInvite();
+    const day = new Date(NOW).toISOString().slice(0, 10);
+    await consumeShareUsage(invite.id, "u_a", 5, store, NOW);
+    await consumeShareUsage(invite.id, "u_a", 5, store, NOW);
+    await consumeShareUsage(invite.id, "u_b", 5, store, NOW);
+    // 다음 날 기록은 다른 문서로 간다.
+    await consumeShareUsage(invite.id, "u_a", 5, store, NOW + 24 * 60 * 60 * 1000);
+
+    const docs = await store.list(SHARE_USAGE_DAILY, 10);
+    expect(docs).toHaveLength(2);
+    const today = docs.find((doc) => doc.id === `${invite.id}_${day}`);
+    expect(today?.data).toMatchObject({ inviteId: invite.id, dayKey: day, calls: 3, callers: 2 });
+    // 호출자 uid 는 짧은 해시로만 남는다.
+    const keys = today?.data.callerKeys as string[];
+    expect(keys).toHaveLength(2);
+    expect(keys.every((key) => /^[a-f0-9]{12}$/.test(key))).toBe(true);
+    expect(JSON.stringify(today?.data ?? {})).not.toContain("u_a");
+  });
+
+  it("집계 문서가 없는 예전 기록은 최근 창에서 메운다", async () => {
+    const { invite } = await makeInvite();
+    const day = new Date(NOW).toISOString().slice(0, 10);
+    // 이 기능 이전에 쌓인 모양(집계 문서 없이 사용 문서만 있는 상태).
+    await store.put(SHARE_USAGE, "legacy_a", { inviteId: invite.id, uid: "u_a", dayKey: day, calls: 3 });
+    await store.put(SHARE_USAGE, "legacy_b", { inviteId: invite.id, uid: "u_b", dayKey: day, calls: 2 });
+
+    const totals = await shareUsageToday([{ id: invite.id, perDayCalls: 9 }], store, NOW);
+    expect(totals.get(invite.id)).toMatchObject({ used: 5, remaining: 4, callers: 2 });
+  });
+
+  it("일별 집계 쓰기가 실패해도 호출은 성공하고 합계는 예전 방식으로 계산된다", async () => {
+    const { invite } = await makeInvite();
+    const inner = new MemoryDocStore();
+    const flaky: DocStore = {
+      kind: inner.kind,
+      get: (collection, id) => inner.get(collection, id),
+      put: (collection, id, data) => inner.put(collection, id, data),
+      patch: (collection, id, partial) => inner.patch(collection, id, partial),
+      delete: (collection, id) => inner.delete(collection, id),
+      list: (collection, limit) => inner.list(collection, limit),
+      atomicIncrement: async (collection, id, decide, options) => {
+        if (collection === SHARE_USAGE_DAILY) throw new Error("daily down");
+        return inner.atomicIncrement(collection, id, decide, options);
+      },
+    };
+
+    const usage = await consumeShareUsage(invite.id, "u_a", 5, flaky, NOW);
+    expect(usage).toMatchObject({ allowed: true, used: 1, remaining: 4 });
+    expect(await store.list(SHARE_USAGE_DAILY, 10)).toHaveLength(0);
+
+    const totals = await shareUsageToday([{ id: invite.id, perDayCalls: 5 }], flaky, NOW);
+    expect(totals.get(invite.id)).toMatchObject({ used: 1, callers: 1 });
+  });
+
+  it("동시 호출에도 일별 집계의 호출 수와 호출자 수가 유실되지 않는다", async () => {
+    const { invite } = await makeInvite();
+    await Promise.all(
+      Array.from({ length: 20 }, (_, index) => consumeShareUsage(invite.id, `u_${index % 4}`, 100, store, NOW)),
+    );
+
+    const totals = await shareUsageToday([{ id: invite.id, perDayCalls: 100 }], store, NOW);
+    expect(totals.get(invite.id)).toMatchObject({ used: 20, callers: 4 });
+  });
+
+  it("직접 집계를 기록할 수도 있다(엿보기 없이)", async () => {
+    const { invite } = await makeInvite();
+    await recordShareUsageDaily(invite.id, "u_a", store, NOW);
+    await recordShareUsageDaily(invite.id, "u_a", store, NOW);
+    await recordShareUsageDaily(invite.id, "u_b", store, NOW);
+
+    const totals = await shareUsageToday([{ id: invite.id, perDayCalls: 5 }], store, NOW);
+    expect(totals.get(invite.id)).toMatchObject({ used: 3, callers: 2, remaining: 2 });
   });
 });

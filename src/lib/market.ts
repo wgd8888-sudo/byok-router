@@ -492,6 +492,37 @@ export async function listMarketCallHistory(
   return entries.sort((a, b) => b.calledAt - a.calledAt).slice(0, limit);
 }
 
+/**
+ * 내 최근 호출 기록을 비운다.
+ *
+ * 문서를 지우지 않고 `entries: []` 로 덮어쓴다.
+ * 지우면 같은 문서를 노리는 동시 기록(atomic)과 문서 수명 조건이 어긋나고,
+ * 다음 호출이 다시 같은 문서에 쌓이는 편이 빈 상태에서도 단순하다.
+ * 호출자 격리는 문서 ID(`sha256(callerId)` 앞 24자)로 유지되므로 남의 기록에는 닿지 않는다.
+ * 반환값은 실제로 비웠는지 여부다(저장소가 거부하면 false).
+ */
+export async function clearMarketCallHistory(
+  callerId: string,
+  store: DocStore = getDocStore(),
+  now = Date.now(),
+): Promise<boolean> {
+  try {
+    const result = await store.atomicIncrement(MARKET_CALL_HISTORY, historyDocId(callerId), () => ({
+      commit: true,
+      set: { entries: [], updatedAt: now },
+    }));
+    return result.committed;
+  } catch {
+    // 원자적 경로가 막히면(저장소 장애) 덮어쓰기로 한 번 더 시도한다.
+    try {
+      await store.put(MARKET_CALL_HISTORY, historyDocId(callerId), { entries: [], updatedAt: now });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
 export interface ListingStats {
   todayCalls: number;
   weekCalls: number;

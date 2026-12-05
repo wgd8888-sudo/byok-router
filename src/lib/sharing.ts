@@ -15,6 +15,8 @@ import { getDocStore, type DocRecord, type DocStore } from "./doc-store";
 export const SHARE_INVITES = "shareInvites";
 export const SHARE_GRANTS = "shareGrants";
 export const SHARE_USAGE = "shareUsage";
+/** 초대·날짜 단위 합계 문서(소유자 화면용). 한도 판정은 `shareUsage` 가 맡는다. */
+export const SHARE_USAGE_DAILY = "shareUsageDaily";
 
 const CODE_PATTERN = /^[A-Za-z0-9_-]{16,40}$/;
 const MAX_PER_DAY = 10_000;
@@ -210,7 +212,12 @@ export interface ShareUsageSnapshot {
 }
 
 function usageId(inviteId: string, uid: string, day: string): string {
-  return `${inviteId}_${day}_${createHash("sha256").update(uid, "utf8").digest("hex").slice(0, 12)}`;
+  return `${inviteId}_${day}_${callerHash(uid)}`;
+}
+
+/** 호출자 uid 를 문서 ID·집계 키에 그대로 드러내지 않도록 짧은 해시로 쓴다. */
+function callerHash(uid: string): string {
+  return createHash("sha256").update(uid, "utf8").digest("hex").slice(0, 12);
 }
 
 export async function peekShareUsage(
@@ -226,7 +233,9 @@ export async function peekShareUsage(
   return { allowed: used < limit, used, limit, remaining: Math.max(0, limit - used), dayKey: day };
 }
 
-/** 호출 1건을 소비한다. 한도를 넘으면 아무것도 쓰지 않고 거부한다. */
+/**
+ * 호출 1건을 소비한다. 한도를 넘으면 아무것도 쓰지 않고 거부한다.
+ */
 export async function consumeShareUsage(
   inviteId: string,
   uid: string,
@@ -251,6 +260,7 @@ export async function consumeShareUsage(
     if (!result.committed) {
       return { allowed: false, used, limit, remaining: 0, dayKey: day };
     }
+    await recordShareUsageDaily(inviteId, uid, store, now);
     return { allowed: true, used, limit, remaining: Math.max(0, limit - used), dayKey: day };
   } catch {
     // 원자적 경로 자체가 실패하면(저장소 장애) 예전 방식으로 최소한 기록한다 — 호출을 막지 않는 쪽을 택한다.
@@ -261,6 +271,7 @@ export async function consumeShareUsage(
     }
     const next = used + 1;
     await store.put(SHARE_USAGE, id, { inviteId, uid, dayKey: day, calls: next, updatedAt: now });
+    await recordShareUsageDaily(inviteId, uid, store, now);
     return { allowed: true, used: next, limit, remaining: Math.max(0, limit - next), dayKey: day };
   }
 }
@@ -276,11 +287,98 @@ export interface InviteUsageToday {
 }
 
 /**
+ * 하루 집계 문서에 이름을 남기는 호출자 최대 수.
+ * 호출자가 아주 많아도 문서 크기가 커지지 않게 하고, 넘으면 `callers` 는 덜 세는 쪽을 택한다(화면용 값).
+ */
+const MAX_TRACKED_DAILY_CALLERS = 200;
+
+function dailyUsageId(inviteId: string, day: string): string {
+  return `${inviteId}_${day}`;
+}
+
+/**
+ * 초대·날짜 단위 합계(`shareUsageDaily`)를 갱신한다.
+ *
+ * 한도 판정은 계속 (초대, 사용자, 날짜) 문서(`shareUsage`)가 맡고, 이 문서는 소유자 화면의 합계만 센다.
+ * `calls` 는 호출마다, `callers` 는 그날 처음 보는 호출자일 때만 원자적으로 더한다.
+ * 집계는 부가 기능이므로 실패해도 호출·한도 판정은 그대로 진행한다.
+ */
+export async function recordShareUsageDaily(
+  inviteId: string,
+  uid: string,
+  store: DocStore = getDocStore(),
+  now = Date.now(),
+): Promise<void> {
+  const day = dayKey(now);
+  const key = callerHash(uid);
+  try {
+    await store.atomicIncrement(SHARE_USAGE_DAILY, dailyUsageId(inviteId, day), (current) => {
+      const seen = Array.isArray(current?.callerKeys)
+        ? current.callerKeys.filter((value): value is string => typeof value === "string")
+        : [];
+      const known = seen.includes(key);
+      const callerKeys = known || seen.length >= MAX_TRACKED_DAILY_CALLERS ? seen : [...seen, key];
+      const increment: Record<string, number> = { calls: 1 };
+      if (!known) increment.callers = 1;
+      return {
+        commit: true,
+        increment,
+        set: { inviteId, dayKey: day, updatedAt: now, callerKeys },
+      };
+    });
+  } catch {
+    // 집계 쓰기가 막혀도 호출은 성공했으므로 조용히 넘긴다(화면은 예전 방식으로 계산한다).
+  }
+}
+
+interface DailyUsageAggregate {
+  calls: number;
+  callers: number;
+}
+
+/** 집계 문서가 오늘·이 초대의 것인지 확인하고 숫자만 꾽아낸다(손상된 문서 방어). */
+function toDailyAggregate(data: Record<string, unknown> | null, day: string): DailyUsageAggregate | null {
+  if (!data || data.dayKey !== day) return null;
+  const calls = typeof data.calls === "number" && Number.isFinite(data.calls) ? Math.max(0, Math.round(data.calls)) : 0;
+  const callers =
+    typeof data.callers === "number" && Number.isFinite(data.callers) ? Math.max(0, Math.round(data.callers)) : 0;
+  return { calls, callers };
+}
+
+/** 집계 문서를 초대별로 읽는다. 작은 배치로 나눠 동시에 읽어 응답 시간을 묶는다. */
+async function readDailyAggregates(
+  inviteIds: string[],
+  day: string,
+  store: DocStore,
+): Promise<Map<string, DailyUsageAggregate>> {
+  const found = new Map<string, DailyUsageAggregate>();
+  const batchSize = 8;
+  for (let start = 0; start < inviteIds.length; start += batchSize) {
+    const batch = inviteIds.slice(start, start + batchSize);
+    const results = await Promise.all(
+      batch.map(async (inviteId) => {
+        try {
+          return [inviteId, toDailyAggregate(await store.get(SHARE_USAGE_DAILY, dailyUsageId(inviteId, day)), day)] as const;
+        } catch {
+          // 읽기 실패는 "집계 없음" 과 같이 다뤄 예전 방식으로 메운다.
+          return [inviteId, null] as const;
+        }
+      }),
+    );
+    for (const [inviteId, aggregate] of results) {
+      if (aggregate) found.set(inviteId, aggregate);
+    }
+  }
+  return found;
+}
+
+/**
  * 초대별 오늘 사용량 합계 — 소유자 화면용 읽기 전용 조회.
  *
- * 사용 기록은 (초대, 사용자, 날짜) 단위 문서라서, 초대 하나의 오늘 합계는 오늘 문서를 모아 더한다.
- * 최근 500건 창에서 오늘 것만 합산하며(개인·팀 규모 전제), 한도 판정에는 쓰지 않는다.
- * 조회가 실패해도 화면이 깨지지 않도록 0 부터 시작한 합계를 돌려준다.
+ * 새 기록은 (초대, 날짜) 집계 문서(`shareUsageDaily`)에서 바로 읽는다. 전체 사용 문서를 훑지 않으므로
+ * 초대·사용자가 늘어도 500건 창 밖으로 밀리는 문제가 없다.
+ * 집계 문서가 없거나 읽지 못한 초대(이 기능 이전에 쌓인 기록)만 예전처럼 최근 500건에서 오늘 것만 더한다.
+ * 어느 경로든 한도 판정에는 쓰지 않고, 조회가 실패해도 0 부터 시작한 합계를 돌려준다.
  */
 export async function shareUsageToday(
   invites: Array<Pick<ShareInvite, "id" | "perDayCalls">>,
@@ -301,21 +399,37 @@ export async function shareUsageToday(
   }
   if (totals.size === 0) return totals;
 
-  let docs: DocRecord[];
-  try {
-    docs = await store.list(SHARE_USAGE, 500);
-  } catch {
-    return totals;
+  const aggregates = await readDailyAggregates([...totals.keys()], day, store);
+  const missing = new Set<string>();
+  for (const [inviteId, entry] of totals) {
+    const aggregate = aggregates.get(inviteId);
+    if (aggregate) {
+      entry.used = aggregate.calls;
+      entry.callers = aggregate.callers;
+    } else {
+      missing.add(inviteId);
+    }
   }
-  for (const doc of docs) {
-    if (doc.data.dayKey !== day) continue;
-    const inviteId = typeof doc.data.inviteId === "string" ? doc.data.inviteId : "";
-    const entry = totals.get(inviteId);
-    if (!entry) continue;
-    const calls = typeof doc.data.calls === "number" ? doc.data.calls : 0;
-    entry.used += calls;
-    if (calls > 0) entry.callers += 1;
+
+  if (missing.size > 0) {
+    let docs: DocRecord[];
+    try {
+      docs = await store.list(SHARE_USAGE, 500);
+    } catch {
+      docs = [];
+    }
+    for (const doc of docs) {
+      if (doc.data.dayKey !== day) continue;
+      const inviteId = typeof doc.data.inviteId === "string" ? doc.data.inviteId : "";
+      if (!missing.has(inviteId)) continue;
+      const entry = totals.get(inviteId);
+      if (!entry) continue;
+      const calls = typeof doc.data.calls === "number" ? doc.data.calls : 0;
+      entry.used += calls;
+      if (calls > 0) entry.callers += 1;
+    }
   }
+
   for (const entry of totals.values()) entry.remaining = Math.max(0, entry.limit - entry.used);
   return totals;
 }

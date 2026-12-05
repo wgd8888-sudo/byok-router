@@ -1,6 +1,6 @@
 "use client";
 
-import { History, LoaderCircle } from "lucide-react";
+import { History, LoaderCircle, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { MarketCallHistoryEntry } from "@/src/lib/market-history";
 
@@ -26,11 +26,16 @@ export function MarketHistoryPanel({ signedIn, revision }: { signedIn: boolean |
   const [entries, setEntries] = useState<MarketCallHistoryEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /** "기록 비우기" 를 누른 뒤 확인을 기다리는 상태(실수로 지우지 않도록 두 단계). */
+  const [confirming, setConfirming] = useState(false);
+  const [clearing, setClearing] = useState(false);
+  const [clearError, setClearError] = useState<string | null>(null);
 
   useEffect(() => {
     if (signedIn !== true) {
       setEntries([]);
       setError(null);
+      setConfirming(false);
       return;
     }
     let cancelled = false;
@@ -57,11 +62,71 @@ export function MarketHistoryPanel({ signedIn, revision }: { signedIn: boolean |
     };
   }, [signedIn, revision]);
 
+  async function clearHistory() {
+    setClearing(true);
+    setClearError(null);
+    try {
+      const response = await fetch("/api/market/history", { method: "DELETE", cache: "no-store" });
+      const data = (await response.json().catch(() => null)) as { cleared?: boolean } | null;
+      if (!response.ok || data?.cleared !== true) {
+        setClearError("기록을 비우지 못했습니다.");
+        return;
+      }
+      // 빈 배열로 돌려 빈 상태 문구로 바로 돌아간다(다시 읽지 않아도 된다).
+      setEntries([]);
+      setConfirming(false);
+    } catch {
+      setClearError("기록을 비우지 못했습니다.");
+    } finally {
+      setClearing(false);
+    }
+  }
+
   return (
     <div className="rounded-3xl border border-line bg-panel p-5">
-      <h2 className="flex items-center gap-2 text-sm font-semibold">
-        <History className="h-4 w-4 text-accent" /> 내 최근 호출 기록
-      </h2>
+      <div className="flex items-center gap-2">
+        <h2 className="flex items-center gap-2 text-sm font-semibold">
+          <History className="h-4 w-4 text-accent" /> 내 최근 호출 기록
+        </h2>
+        {signedIn === true && entries.length > 0 && !loading ? (
+          <button
+            className="ml-auto inline-flex items-center gap-1 rounded-md border border-line bg-panel-2 px-2 py-1 text-[10px] text-muted transition hover:text-ink disabled:opacity-50"
+            disabled={clearing}
+            onClick={() => {
+              setClearError(null);
+              setConfirming(true);
+            }}
+            type="button"
+          >
+            <Trash2 className="h-2.5 w-2.5" /> 기록 비우기
+          </button>
+        ) : null}
+      </div>
+
+      {confirming && signedIn === true ? (
+        <div className="mt-2 flex flex-wrap items-center gap-2 rounded-xl border border-line bg-panel-2 p-2.5 text-[11px]">
+          <span className="text-muted">내 호출 기록을 모두 비울까요?</span>
+          <button
+            className="ml-auto inline-flex items-center gap-1 rounded-md bg-bad px-2 py-1 text-[10px] font-semibold text-white transition disabled:opacity-50"
+            disabled={clearing}
+            onClick={() => void clearHistory()}
+            type="button"
+          >
+            {clearing ? <LoaderCircle className="h-2.5 w-2.5 animate-spin" /> : <Trash2 className="h-2.5 w-2.5" />}
+            {clearing ? "비우는 중…" : "비우기"}
+          </button>
+          <button
+            className="inline-flex items-center rounded-md border border-line px-2 py-1 text-[10px] text-muted transition hover:text-ink disabled:opacity-50"
+            disabled={clearing}
+            onClick={() => setConfirming(false)}
+            type="button"
+          >
+            취소
+          </button>
+        </div>
+      ) : null}
+
+      {clearError ? <p className="mt-2 text-[11px] text-bad">{clearError}</p> : null}
 
       {signedIn === false ? (
         <p className="mt-2 text-[11px] text-muted">로그인하면 내가 호출한 기록을 볼 수 있습니다.</p>
@@ -105,7 +170,8 @@ export function MarketHistoryPanel({ signedIn, revision }: { signedIn: boolean |
       )}
 
       <p className="mt-2 text-[10px] text-muted">
-        최근 25건까지 남기며 경로·상태·집계만 저장합니다. 본문·쿼리·API 키는 저장하지 않습니다.
+        최근 25건까지 남기며 경로·상태·집계만 저장합니다. 본문·쿼리·API 키는 저장하지 않습니다. &ldquo;기록 비우기&rdquo;로 언제든
+        내 기록만 지울 수 있습니다.
       </p>
     </div>
   );

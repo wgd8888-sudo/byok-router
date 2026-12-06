@@ -84,6 +84,8 @@ export async function GET(): Promise<Response> {
       sharing: "invite code + per-day cap + expiry + category scope",
       market:
         "credits + free daily limit, no payment collection; in-app call console (/market); per-caller call history (no body/keys, clearable)",
+      audit:
+        "hash chain with per-tenant actor labels (hashed, no uid); /api/v1/audit?owner=me|t_… — admin: all or one tenant, member: own tenant only",
     },
     providers: PROVIDER_LIST.map((provider) => ({
       id: provider.id,

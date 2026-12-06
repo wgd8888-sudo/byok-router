@@ -54,10 +54,16 @@ interface HealthPayload {
 interface AuditPayload {
   entries: AuditEntry[];
   total: number;
-  chain: { valid: boolean; checked: number };
+  matched: number;
+  scope: "all" | "self" | "tenant";
+  actor: string | null;
+  selfActor: string;
+  tenants: Array<{ actor: string; count: number; firstSeq: number; lastSeq: number }> | null;
+  chain: { valid: boolean; checked: number; scope?: string };
 }
 
 interface SessionPayload {
+  kind: "admin" | "user" | null;
   authenticated: boolean;
   locked: boolean;
   demoMode: boolean;
@@ -92,13 +98,15 @@ export function Dashboard() {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const [session, setSession] = useState<SessionPayload | null>(null);
+  /** 감사 필터: "all"(관리자 전체·사용자는 서버가 본인으로 좁힘) · "me" · 테넌트 라벨 */
+  const [auditOwner, setAuditOwner] = useState<string>("all");
+  const [auditTick, setAuditTick] = useState(0);
 
   const load = useCallback(async () => {
     try {
-      const [slotsResponse, healthResponse, auditResponse] = await Promise.all([
+      const [slotsResponse, healthResponse] = await Promise.all([
         fetch("/api/slots", { cache: "no-store" }),
         fetch("/api/health", { cache: "no-store" }),
-        fetch("/api/v1/audit?limit=12", { cache: "no-store" }),
       ]);
       if (slotsResponse.status === 401) {
         setSession((current) => (current ? { ...current, authenticated: false } : current));
@@ -108,10 +116,9 @@ export function Dashboard() {
       if (!slotsResponse.ok || !healthResponse.ok) throw new Error("상태를 불러오지 못했습니다.");
       const slotsData = (await slotsResponse.json()) as SlotsPayload;
       const healthData = (await healthResponse.json()) as HealthPayload;
-      const auditData = auditResponse.ok ? ((await auditResponse.json()) as AuditPayload) : null;
       setSlots(slotsData.slots);
       setHealth(healthData);
-      setAudit(auditData);
+      setAuditTick((tick) => tick + 1);
       setError(null);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "알 수 없는 오류");
@@ -119,6 +126,30 @@ export function Dashboard() {
       setLoading(false);
     }
   }, []);
+
+  // 감사 로그는 필터가 바뀌거나 새 항목이 생길 때만 따로 불러온다.
+  useEffect(() => {
+    if (!session?.authenticated) return;
+    let cancelled = false;
+    const params = new URLSearchParams({ limit: "12" });
+    if (auditOwner !== "all") params.set("owner", auditOwner);
+    void (async () => {
+      try {
+        const response = await fetch(`/api/v1/audit?${params.toString()}`, { cache: "no-store" });
+        if (!response.ok) {
+          if (!cancelled) setAudit(null);
+          return;
+        }
+        const data = (await response.json()) as AuditPayload;
+        if (!cancelled) setAudit(data);
+      } catch {
+        if (!cancelled) setAudit(null);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [auditOwner, auditTick, session]);
 
   const bootstrap = useCallback(async () => {
     try {
@@ -140,6 +171,7 @@ export function Dashboard() {
   const handleAuthenticated = useCallback(async () => {
     const response = await fetch("/api/auth/session", { cache: "no-store" });
     if (response.ok) setSession((await response.json()) as SessionPayload);
+    setAuditOwner("all");
     setLoading(true);
     await load();
   }, [load]);
@@ -148,6 +180,7 @@ export function Dashboard() {
     await fetch("/api/auth/logout", { method: "POST" }).catch(() => null);
     setSlots([]);
     setAudit(null);
+    setAuditOwner("all");
     setSession((current) => (current ? { ...current, authenticated: false, expiresAt: null } : current));
   }
 
@@ -508,12 +541,55 @@ export function Dashboard() {
           </span>
         </div>
 
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-panel px-6 py-2.5 text-[11px] text-muted">
+          <span>
+            {audit?.scope === "self" ? (
+              <>내 기록만 표시합니다(사용자는 본인 테넌트로 자동 한정).</>
+            ) : audit?.scope === "tenant" ? (
+              <>
+                테넌트 <span className="mono text-ink">{audit.actor}</span> 관련 기록만 표시합니다.
+              </>
+            ) : (
+              <>모든 테넌트 기록을 표시합니다(관리자).</>
+            )}{" "}
+            표시 <span className="mono text-ink">{audit?.entries.length ?? 0}</span>건
+            {audit && audit.scope !== "all" ? (
+              <> · 관련 <span className="mono text-ink">{audit.matched}</span>건</>
+            ) : null}{" "}
+            · 체인 검증은 전체{" "}
+            <span className="mono text-ink">{audit?.chain.checked ?? 0}</span>건 기준
+          </span>
+          {session.kind === "admin" ? (
+            <label className="flex items-center gap-2">
+              <span className="text-[10px] uppercase tracking-wider">테넌트</span>
+              <select
+                className="rounded-lg border border-line bg-panel-2 px-2 py-1 text-[11px] text-ink outline-none focus:border-accent"
+                onChange={(event) => setAuditOwner(event.target.value)}
+                value={auditOwner}
+              >
+                <option value="all">전체</option>
+                <option value="me">내 테넌트</option>
+                {(audit?.tenants ?? [])
+                  .filter((tenant) => tenant.actor !== audit?.selfActor)
+                  .map((tenant) => (
+                    <option key={tenant.actor} value={tenant.actor}>
+                      {tenant.actor} · {tenant.count}건
+                    </option>
+                  ))}
+              </select>
+            </label>
+          ) : (
+            <span className="mono">내 테넌트 {audit?.selfActor ?? "—"}</span>
+          )}
+        </div>
+
         <div className="overflow-x-auto">
-          <table className="w-full min-w-[680px] text-left text-xs">
+          <table className="w-full min-w-[780px] text-left text-xs">
             <thead className="bg-panel-2 text-[10px] uppercase tracking-wider text-muted">
               <tr>
                 <th className="px-4 py-2.5 font-medium">#</th>
                 <th className="px-4 py-2.5 font-medium">이벤트</th>
+                <th className="px-4 py-2.5 font-medium">주체</th>
                 <th className="px-4 py-2.5 font-medium">슬롯</th>
                 <th className="px-4 py-2.5 font-medium">상태</th>
                 <th className="px-4 py-2.5 font-medium">본문 해시</th>
@@ -526,6 +602,12 @@ export function Dashboard() {
                 <tr className="border-t border-line/70" key={entry.seq}>
                   <td className="mono px-4 py-2.5 text-muted">{entry.seq}</td>
                   <td className="px-4 py-2.5 font-medium">{AUDIT_LABEL[entry.event] ?? entry.event}</td>
+                  <td className="mono px-4 py-2.5 text-muted">
+                    {entry.actor ?? "—"}
+                    {entry.ownerActor && entry.ownerActor !== entry.actor ? (
+                      <span className="ml-1 text-[10px] text-muted">→ {entry.ownerActor}</span>
+                    ) : null}
+                  </td>
                   <td className="px-4 py-2.5 text-muted">{entry.slotId ?? "—"}</td>
                   <td className="mono px-4 py-2.5">{entry.status ?? "—"}</td>
                   <td className="mono px-4 py-2.5 text-muted">{entry.bodyHash ?? "—"}</td>
@@ -535,7 +617,7 @@ export function Dashboard() {
               ))}
               {audit && audit.entries.length === 0 ? (
                 <tr>
-                  <td className="px-4 py-8 text-center text-muted" colSpan={7}>
+                  <td className="px-4 py-8 text-center text-muted" colSpan={8}>
                     아직 기록이 없습니다. 시뮬레이터로 요청을 보내 보세요.
                   </td>
                 </tr>

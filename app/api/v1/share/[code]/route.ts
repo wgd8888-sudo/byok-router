@@ -1,4 +1,5 @@
 import { jsonError, jsonOk, readJsonBody } from "@/src/lib/http";
+import { auditActorLabel } from "@/src/lib/audit";
 import { getRuntime } from "@/src/lib/runtime";
 import { proxyWithRuntime } from "@/src/lib/runtime";
 import { requirePrincipal } from "@/src/lib/session-user";
@@ -77,7 +78,7 @@ export async function POST(request: Request, context: RouteContext): Promise<Res
       method: payload.method === "GET" ? "GET" : "POST",
       body: payload.body,
     },
-    { ownerId: invite.ownerId, allowedSlotIds },
+    { ownerId: invite.ownerId, allowedSlotIds, actor: auditActorLabel(guard.principal.ownerId) },
   );
 
   return jsonOk(

@@ -13,6 +13,7 @@ import {
   peekShareUsage,
   redeemShareInvite,
   recordShareUsageDaily,
+  resetShareUsageReconcileForTests,
   revokeShareInvite,
   SHARE_USAGE,
   SHARE_USAGE_DAILY,
@@ -24,6 +25,7 @@ let store: MemoryDocStore;
 
 beforeEach(() => {
   store = new MemoryDocStore();
+  resetShareUsageReconcileForTests();
 });
 
 async function makeInvite(code?: string) {
@@ -327,5 +329,70 @@ describe("invite usage summary", () => {
 
     const totals = await shareUsageToday([{ id: invite.id, perDayCalls: 5 }], store, NOW);
     expect(totals.get(invite.id)).toMatchObject({ used: 3, callers: 2, remaining: 2 });
+  });
+
+  it("집계가 적게 남아 있으면 사용 문서로 보정하고 집계 문서도 고친다", async () => {
+    const { invite } = await makeInvite();
+    await consumeShareUsage(invite.id, "u_a", 9, store, NOW);
+    await consumeShareUsage(invite.id, "u_a", 9, store, NOW);
+    // 집계 쓰기가 실패한 상황을 흡사한다: 사용 문서만 5회로 앞서 있고 집계는 2회에 멀어 있다.
+    const usageDocs = await store.list(SHARE_USAGE, 10);
+    const usageDoc = usageDocs.find((doc) => doc.data.inviteId === invite.id);
+    expect(usageDoc).toBeDefined();
+    await store.put(SHARE_USAGE, usageDoc!.id, { ...usageDoc!.data, calls: 5 });
+
+    const totals = await shareUsageToday([{ id: invite.id, perDayCalls: 9 }], store, NOW);
+    expect(totals.get(invite.id)).toMatchObject({ used: 5, callers: 1, remaining: 4 });
+
+    // 집계 문서도 5 로 고쳐져 다음 읽기(다른 인스턴스 포함)와 어긋나지 않는다.
+    const day = new Date(NOW).toISOString().slice(0, 10);
+    const aggregate = await store.get(SHARE_USAGE_DAILY, `${invite.id}_${day}`);
+    expect(aggregate).toMatchObject({ calls: 5, callers: 1 });
+  });
+
+  it("보정은 집계 값을 낮추지 않는다", async () => {
+    const { invite } = await makeInvite();
+    for (let index = 0; index < 4; index += 1) await recordShareUsageDaily(invite.id, "u_a", store, NOW);
+    // 사용 문서가 아직 없거나 적어도 집계(4)를 되돌리지 않는다.
+    await store.put(SHARE_USAGE, "only_one", { inviteId: invite.id, uid: "u_b", dayKey: new Date(NOW).toISOString().slice(0, 10), calls: 1 });
+
+    const totals = await shareUsageToday([{ id: invite.id, perDayCalls: 9 }], store, NOW);
+    expect(totals.get(invite.id)).toMatchObject({ used: 4, callers: 1 });
+  });
+
+  it("보정 스캔은 5분에 한 번만 돌고, 실패해도 집계 값으로 응답한다", async () => {
+    const { invite } = await makeInvite();
+    const inner = new MemoryDocStore();
+    let listCalls = 0;
+    let listBroken = false;
+    const counting: DocStore = {
+      kind: inner.kind,
+      get: (collection, id) => inner.get(collection, id),
+      put: (collection, id, data) => inner.put(collection, id, data),
+      patch: (collection, id, partial) => inner.patch(collection, id, partial),
+      delete: (collection, id) => inner.delete(collection, id),
+      list: (collection, limit) => {
+        if (collection === SHARE_USAGE) {
+          listCalls += 1;
+          if (listBroken) throw new Error("usage down");
+        }
+        return inner.list(collection, limit);
+      },
+      atomicIncrement: (collection, id, decide, options) => inner.atomicIncrement(collection, id, decide, options),
+    };
+    await consumeShareUsage(invite.id, "u_a", 5, counting, NOW);
+
+    await shareUsageToday([{ id: invite.id, perDayCalls: 5 }], counting, NOW);
+    expect(listCalls).toBe(1);
+
+    // 주기 안에서는 다시 훑지 않는다.
+    await shareUsageToday([{ id: invite.id, perDayCalls: 5 }], counting, NOW + 60_000);
+    expect(listCalls).toBe(1);
+
+    // 주기가 지나면 다시 훑고, 스캔이 실패해도 집계 값으로 응답한다.
+    listBroken = true;
+    const totals = await shareUsageToday([{ id: invite.id, perDayCalls: 5 }], counting, NOW + 6 * 60_000);
+    expect(listCalls).toBe(2);
+    expect(totals.get(invite.id)).toMatchObject({ used: 1, callers: 1 });
   });
 });

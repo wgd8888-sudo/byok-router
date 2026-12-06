@@ -19,7 +19,7 @@
 | SSRF | `src/lib/ssrf-guard.ts` — 공식 호스트·경로 화이트리스트, 사설 IP/메타데이터/리다이렉트 차단, DNS 재확인 |
 | 프록시 | `app/api/v1/proxy` — 캡 → 복호화 → 호출 → 즉시 폐기, 본문 해시만 감사 기록 |
 | 슬롯 | `app/api/slots` — 등록/조회/킬 스위치/쿨다운 해제/삭제 |
-| 감사 | `src/lib/audit.ts` — 해시 체인, 요청 본문 미저장 |
+| 감사 | `src/lib/audit.ts` — 해시 체인(테넌트 라벨 포함), 요청 본문 미저장, `GET /api/v1/audit?owner=me\|t_…` 테넌트 필터 |
 | 인증 | `src/lib/auth.ts` 관리자 비밀번호 잠금 · `src/lib/session-user.ts` 회원 세션(HMAC 쿠키, uid 스코프) |
 | 회원 인증 | `src/lib/firebase-id-token.ts` — Firebase ID 토큰을 **공개 x509 인증서로 RS256 검증**(외부 SDK·유료 검증 서비스 없음). `POST /api/auth/firebase` 가 HttpOnly 세션으로 교환 |
 | 멀티테넌시 | 슬롯 저장소가 `ownerId` 로 스코프 — 사용자는 Firestore `users/{uid}/slots`, 관리자는 기존 `slots` |
@@ -89,8 +89,9 @@ curl -b cookies.txt -X POST localhost:3000/api/v1/proxy \
   -H 'content-type: application/json' \
   -d '{"providerId":"openai","prompt":"hello","simulate":{"failures":[429]}}'
 
-# 감사 체인
+# 감사 체인 (관리자: 전체/테넌트 필터, 회원: 본인 테넌트만)
 curl -b cookies.txt localhost:3000/api/v1/audit
+curl -b cookies.txt 'localhost:3000/api/v1/audit?owner=me'
 
 # 로그아웃(쿠키 만료)
 curl -b cookies.txt -X POST localhost:3000/api/auth/logout
@@ -145,7 +146,7 @@ curl -b cookies.txt localhost:3000/api/market/listings/mine
 - **SSRF**: URL 입력을 받지 않고 `providerId + path` 만 받습니다. 호스트는 고정, 스킴 https·포트 443, 리다이렉트 금지, 사설 IP/메타데이터 차단, 라이브 모드에서 DNS 해석 결과까지 검사합니다.
 - **폭주 방어**: 슬롯별 분당/일일 상한, 요청당 시도 4회, 본문 256KB 상한.
 - **업스트림 한도 신호**: 응답 헤더만 읽습니다(본문·계정 정보 없음). `retry-after`·리셋 시각은 최대 6시간으로 자르고, 리셋 시각이 지난 스냅샷은 무시합니다. 잔여 0 또는 임박(요청 1회·토큰 2,000 이하) 슬롯은 429를 맞기 전에 다음 후보로 미룹니다.
-- **감사**: `sha256(prevHash + fields)` 체인. 본문은 해시·길이만.
+- **감사**: `sha256(prevHash + fields)` 체인. 본문은 해시·길이만. 각 항목의 `actor` 에는 uid 대신 salt 를 섞은 테넌트 라벨(`t_` + sha256 앞 12자)을 남기고, `actor` 도 해시 입력이라 라벨을 바꾸면 체인이 깨집니다. 관리자는 `?owner=` 로 전체/특정 테넌트를, 회원은 언제나 자기 테넌트 항목만 봅니다(다른 라벨 요청은 403). 체인 검증은 필터와 무관하게 보관된 전체 체인 기준입니다.
 - **회원 세션**: Firebase ID 토큰을 Google 공개 인증서로 RS256 검증(aud=projectId, iss=securetoken, exp 확인)한 뒤 HMAC 서명 쿠키로 uid 만 담습니다. 토큰 원문은 저장하지 않습니다.
 - **테넌트 격리**: 모든 슬롯 조회·수정·프록시는 요청 주체의 `ownerId` 로 스코프됩니다. 남의 슬롯 ID 로는 404 입니다.
 - **공유 경계**: 초대 코드 원문은 저장하지 않고(sha256), 호출 시 코드 상태·등록 여부·카테고리·일일 한도를 모두 확인합니다. 화면에서 특정 키만 골라 공유할 수 있고, 그 목록 밖의 슬롯은 라우터가 고르지 않습니다.
@@ -158,6 +159,7 @@ curl -b cookies.txt localhost:3000/api/market/listings/mine
 - Firestore 어댑터는 REST + 서비스 계정 JWT→OAuth 토큰 자동 갱신까지 구현되어 있습니다. 실제 프로젝트에 붙여 CRUD 를 확인하는 것은 배포 단계의 일입니다.
 - Web API 키만 쓰는 모드는 Firebase 규칙이 공개(test mode)여야 동작합니다. 운영에서는 서비스 계정으로 규칙을 `request.auth != null` 로 잠그세요.
 - 세션은 무상태 토큰이라 서버 쪽 강제 폐기(즉시 로그아웃 전파)와 기기별 토큰은 2단계입니다. 비밀번호를 바꾸면 기존 세션은 서명이 맞지 않아 즉시 무효가 됩니다.
+- 감사 체인은 프로세스 메모리(최근 300건)에 남습니다. 서버리스 인스턴스마다 따로 쌓이고 재시작하면 비어, 영속 감사 저장소는 2단계입니다. 테넌트 필터·건수도 이 보관 창 기준입니다.
 - 스트리밍(SSE) 패스스루, 사용량 자동 동기화, 조직 권한, 키 로테이션 UI는 2단계입니다.
 - 한도 헤더는 provider가 실제로 내려줄 때만 유효합니다. 헤더가 없는 provider(예: Gemini 일부 경로)는 기존처럼 429 응답 기반 쿨다운으로 동작합니다. 사용량 대시보드 API와의 동기화는 2단계입니다.
 - **PQC TLS 는 구현되어 있지 않습니다.** 전송 보호는 플랫폼 TLS 1.3 에 의존하며, 하이브리드 키 교환 적용은 런타임 지원 확인 후 검토합니다.

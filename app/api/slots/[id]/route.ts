@@ -1,4 +1,4 @@
-import { appendAudit } from "@/src/lib/audit";
+import { appendAudit, auditActorLabel } from "@/src/lib/audit";
 import { requirePrincipal } from "@/src/lib/session-user";
 import { jsonError, jsonOk, readJsonBody } from "@/src/lib/http";
 import { getRuntime } from "@/src/lib/runtime";
@@ -56,6 +56,7 @@ export async function PATCH(request: Request, context: RouteContext): Promise<Re
   if (parsed.value.enabled !== undefined && parsed.value.enabled !== current.enabled) {
     appendAudit({
       event: parsed.value.enabled ? "slot.resume" : "slot.kill",
+      actor: auditActorLabel(guard.principal.ownerId),
       slotId: id,
       providerId: updated.providerId,
       note: parsed.value.enabled ? "킬 스위치 해제" : "킬 스위치 발동",
@@ -82,6 +83,7 @@ export async function DELETE(request: Request, context: RouteContext): Promise<R
 
   appendAudit({
     event: "slot.deleted",
+    actor: auditActorLabel(guard.principal.ownerId),
     slotId: id,
     providerId: current.providerId,
     note: "슬롯 삭제(암호문 함께 폐기)",

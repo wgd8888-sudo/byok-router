@@ -163,6 +163,10 @@ export interface AuditEntry {
   seq: number;
   ts: string;
   event: AuditEvent;
+  /** 실행 주체의 테넌트 라벨(`t_` + sha256 앞 12자). uid 원문은 저장하지 않는다. */
+  actor?: string;
+  /** 실행 주체와 다른 테넌트의 슬롯·키가 쓰였을 때 그 테넌트 라벨(공유 호출 등). */
+  ownerActor?: string;
   slotId?: string;
   providerId?: ProviderId;
   status?: number;

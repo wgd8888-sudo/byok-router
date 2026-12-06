@@ -336,6 +336,89 @@ interface DailyUsageAggregate {
   callers: number;
 }
 
+/**
+ * 집계 보정 주기.
+ * 집계 문서 쓰기가 한 번 실패하면 그 뒤 호출이 쌓여도 표시 합계가 그만큼 적게 남는다.
+ * 그래서 가끔(프로세스당 5분에 한 번) 사용 문서를 다시 세어 더 큰 값으로 맞춘다.
+ * 대시보드를 새로고침할 때마다 500건을 훑지 않도록 이 간격을 둔다.
+ */
+const RECONCILE_INTERVAL_MS = 5 * 60 * 1000;
+
+interface ReconcileState {
+  store: DocStore;
+  day: string;
+  at: number;
+}
+
+let reconcileState: ReconcileState | null = null;
+
+/** 테스트에서 보정 주기를 초기화한다. */
+export function resetShareUsageReconcileForTests(): void {
+  reconcileState = null;
+}
+
+/** 이번 읽기에서 보정 스캔을 돌릴지 판단하고, 돌린다면 시각을 먼저 찍어 동시 요청이 겹치지 않게 한다. */
+function shouldReconcile(store: DocStore, day: string, now: number): boolean {
+  const current = reconcileState;
+  if (current && current.store === store && current.day === day && now - current.at < RECONCILE_INTERVAL_MS) {
+    return false;
+  }
+  reconcileState = { store, day, at: now };
+  return true;
+}
+
+/** 최근 사용 문서 창에서 (초대, 오늘) 합계를 다시 센다. 창 밖 문서는 세지 못하므로 "더 큰 값" 보정에만 쓴다. */
+async function sumUsageDocs(
+  inviteIds: Set<string>,
+  day: string,
+  store: DocStore,
+): Promise<Map<string, DailyUsageAggregate>> {
+  const sums = new Map<string, DailyUsageAggregate>();
+  let docs: DocRecord[] = [];
+  try {
+    docs = await store.list(SHARE_USAGE, 500);
+  } catch {
+    return sums;
+  }
+  for (const doc of docs) {
+    if (doc.data.dayKey !== day) continue;
+    const inviteId = typeof doc.data.inviteId === "string" ? doc.data.inviteId : "";
+    if (!inviteIds.has(inviteId)) continue;
+    const calls = typeof doc.data.calls === "number" ? Math.max(0, doc.data.calls) : 0;
+    const entry = sums.get(inviteId) ?? { calls: 0, callers: 0 };
+    entry.calls += calls;
+    if (calls > 0) entry.callers += 1;
+    sums.set(inviteId, entry);
+  }
+  return sums;
+}
+
+/** 보정한 값을 집계 문서에 되쓴다(현재 값보다 클 때만, 원자적으로). 실패는 무시한다. */
+async function repairDailyAggregate(
+  store: DocStore,
+  inviteId: string,
+  day: string,
+  calls: number,
+  callers: number,
+  now: number,
+): Promise<void> {
+  try {
+    await store.atomicIncrement(SHARE_USAGE_DAILY, dailyUsageId(inviteId, day), (current) => {
+      const currentCalls = typeof current?.calls === "number" ? current.calls : 0;
+      const currentCallers = typeof current?.callers === "number" ? current.callers : 0;
+      const nextCalls = Math.max(currentCalls, calls);
+      const nextCallers = Math.max(currentCallers, callers);
+      if (nextCalls === currentCalls && nextCallers === currentCallers) return { commit: false };
+      return {
+        commit: true,
+        set: { inviteId, dayKey: day, calls: nextCalls, callers: nextCallers, repairedAt: now },
+      };
+    });
+  } catch {
+    // 보정 실패는 무해하다 — 다음 읽기에서 다시 시도한다.
+  }
+}
+
 /** 집계 문서가 오늘·이 초대의 것인지 확인하고 숫자만 꾽아낸다(손상된 문서 방어). */
 function toDailyAggregate(data: Record<string, unknown> | null, day: string): DailyUsageAggregate | null {
   if (!data || data.dayKey !== day) return null;
@@ -428,6 +511,24 @@ export async function shareUsageToday(
       entry.used += calls;
       if (calls > 0) entry.callers += 1;
     }
+  }
+
+  // 집계 문서가 있는 초대는 한 번씩 사용 문서와 대조해 "적게 남은" 합계를 보정한다.
+  // 집계 쓰기가 실패한 뒤에도 화면 값이 실제 호출 수를 따라가고, 집계 문서도 스스로 고쳐진다.
+  const withAggregate = [...totals.values()].filter((entry) => aggregates.has(entry.inviteId));
+  if (withAggregate.length > 0 && shouldReconcile(store, day, now)) {
+    const sums = await sumUsageDocs(new Set(withAggregate.map((entry) => entry.inviteId)), day, store);
+    await Promise.all(
+      withAggregate.map(async (entry) => {
+        const sum = sums.get(entry.inviteId);
+        if (!sum) return;
+        if (sum.calls <= entry.used && sum.callers <= entry.callers) return;
+        entry.used = Math.max(entry.used, sum.calls);
+        entry.callers = Math.max(entry.callers, sum.callers);
+        entry.remaining = Math.max(0, entry.limit - entry.used);
+        await repairDailyAggregate(store, entry.inviteId, day, entry.used, entry.callers, now);
+      }),
+    );
   }
 
   for (const entry of totals.values()) entry.remaining = Math.max(0, entry.limit - entry.used);

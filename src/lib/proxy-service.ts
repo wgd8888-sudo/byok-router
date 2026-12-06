@@ -63,6 +63,10 @@ export interface ProxyDeps {
   maxAttempts?: number;
   /** 공유 코드로 호출할 때: 소유자 슬롯 중 이 목록만 쓴다. */
   allowedSlotIds?: string[];
+  /** 감사 항목에 남길 실행 주체의 테넌트 라벨(`auditActorLabel(ownerId)`). */
+  actor?: string;
+  /** 슬롯 저장소 테넌트의 라벨. 실행 주체와 다르면(공유 호출) 감사에 함께 남긴다. */
+  ownerLabel?: string;
 }
 
 const UPSTREAM_TIMEOUT_MS = 20_000;
@@ -75,7 +79,8 @@ export async function runProxy(input: ProxyRequestInput, deps: ProxyDeps): Promi
   const startedAt = now();
 
   const record = (entry: Parameters<typeof appendAudit>[0]): void => {
-    auditSeq.push(appendAudit(entry).seq);
+    const ownerActor = deps.ownerLabel && deps.ownerLabel !== deps.actor ? deps.ownerLabel : undefined;
+    auditSeq.push(appendAudit({ ...entry, actor: deps.actor, ownerActor }).seq);
   };
 
   const fail = (

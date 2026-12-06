@@ -1,4 +1,4 @@
-import { appendAudit } from "@/src/lib/audit";
+import { appendAudit, auditActorLabel } from "@/src/lib/audit";
 import { fingerprintSecret, maskSecret } from "@/src/lib/crypto";
 import { jsonError, jsonOk, readJsonBody } from "@/src/lib/http";
 import { getRuntime } from "@/src/lib/runtime";
@@ -61,9 +61,10 @@ export async function POST(request: Request): Promise<Response> {
   const record = await repository.create(parsed.value);
   appendAudit({
     event: "slot.created",
+    actor: auditActorLabel(guard.principal.ownerId),
     slotId: record.id,
     providerId: record.providerId,
-    note: `${guard.principal.ownerId} · ${record.category} · 월 ${record.monthlyQuota}회`,
+    note: `${record.category} · 월 ${record.monthlyQuota}회`,
   });
 
   // 원문·봉투·지문은 응답에 싣지 않는다.

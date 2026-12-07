@@ -7,7 +7,6 @@ import {
   issueUserSession,
   ownerIdForUid,
   requirePrincipal,
-  resolvePrincipal,
   userSessionCookie,
   verifyUserSession,
 } from "./session-user";
@@ -81,39 +80,41 @@ describe("principal resolution", () => {
   // 쿠키 만료는 실제 시각(Date.now)으로 검증되므로 발급도 현재 시각 기준으로 한다.
   const fresh = () => Date.now();
 
-  it("관리자 세션이 있으면 admin 이다", () => {
+  it("관리자 세션이 있으면 admin 이다", async () => {
     const admin = issueSession(ENV, fresh());
-    const principal = resolvePrincipal(request([[SESSION_COOKIE, encodeURIComponent(admin.token)]]), ENV);
-    expect(principal).toMatchObject({ kind: "admin", ownerId: "admin" });
+    const outcome = await authorizeRequest(request([[SESSION_COOKIE, encodeURIComponent(admin.token)]]), ENV);
+    expect(outcome).toMatchObject({ reason: "ok", principal: { kind: "admin", ownerId: "admin" } });
   });
 
-  it("회원 세션이 있으면 그 uid 의 ownerId 를 쓴다", () => {
+  it("회원 세션이 있으면 그 uid 의 ownerId 를 쓴다", async () => {
     const user = issueUserSession("uid-xyz", "a@b.c", ENV, fresh());
-    const principal = resolvePrincipal(request([[USER_SESSION_COOKIE, encodeURIComponent(user.token)]]), ENV);
-    expect(principal).toMatchObject({ kind: "user", ownerId: "u_uid-xyz", uid: "uid-xyz", email: "a@b.c" });
+    const outcome = await authorizeRequest(request([[USER_SESSION_COOKIE, encodeURIComponent(user.token)]]), ENV);
+    expect(outcome.principal).toMatchObject({ kind: "user", ownerId: "u_uid-xyz", uid: "uid-xyz", email: "a@b.c" });
   });
 
-  it("둘 다 있으면 관리자를 우선한다", () => {
+  it("둘 다 있으면 관리자를 우선한다", async () => {
     const admin = issueSession(ENV, fresh());
     const user = issueUserSession("uid-xyz", null, ENV, fresh());
-    const principal = resolvePrincipal(
+    const outcome = await authorizeRequest(
       request([
         [SESSION_COOKIE, encodeURIComponent(admin.token)],
         [USER_SESSION_COOKIE, encodeURIComponent(user.token)],
       ]),
       ENV,
     );
-    expect(principal?.kind).toBe("admin");
+    expect(outcome.principal?.kind).toBe("admin");
   });
 
-  it("잠긴 배포에서 세션이 없으면 null", () => {
-    expect(resolvePrincipal(request(), ENV)).toBeNull();
+  it("잠긴 배포에서 세션이 없으면 null", async () => {
+    expect(await authorizeRequest(request(), ENV)).toMatchObject({ principal: null, reason: "unauthenticated" });
   });
 
-  it("잠금이 꺼진 데모에서는 관리자로 통과한다", () => {
-    expect(resolvePrincipal(request(), { BYOK_INSECURE_COOKIES: "1" } as unknown as NodeJS.ProcessEnv)).toMatchObject({
-      kind: "admin",
-    });
+  it("잠금이 꺼진 데모에서는 관리자로 통과한다", async () => {
+    const outcome = await authorizeRequest(
+      request(),
+      { BYOK_INSECURE_COOKIES: "1" } as unknown as NodeJS.ProcessEnv,
+    );
+    expect(outcome.principal).toMatchObject({ kind: "admin" });
   });
 
   it("가드가 미로그인 요청에 401 을 만든다", async () => {

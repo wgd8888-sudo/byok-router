@@ -9,8 +9,8 @@
  * 관리자 세션(`byok_admin_session`)은 그대로 유지되며, 두 세션이 함께 있으면 관리자로 본다.
  *
  * 회원 세션은 `userSessionMeta/{uid}.revokedBefore` 로 서버 측 폐기가 가능하다(session-revocation.ts).
- * 그래서 보호 API 는 `requirePrincipal`(async) 을 써야 하며, 서명만 보는 `resolvePrincipal` 은
- * 폐기를 확인하지 않는다는 점을 기억해야 한다.
+ * 그래서 보호 API 는 `requirePrincipal`(async) 하나만 쓴다 — 서명만 확인하고 폐기를 건너뛰는
+ * 동기 헬퍼를 두지 않는다(그런 헬퍼가 있으면 새 라우트가 실수로 폐기를 우회한다).
  */
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { NextResponse } from "next/server";
@@ -162,35 +162,6 @@ export function ownerIdForUid(uid: string): string {
   return `u_${uid}`;
 }
 
-export function resolvePrincipal(
-  request: Request,
-  env: NodeJS.ProcessEnv = process.env,
-): Principal | null {
-  const cookie = request.headers.get("cookie");
-  const adminToken = readCookie(cookie, SESSION_COOKIE);
-  if (verifySession(adminToken, env).valid) {
-    return { kind: "admin", ownerId: ADMIN_OWNER_ID };
-  }
-
-  const userToken = readCookie(cookie, USER_SESSION_COOKIE);
-  const user = verifyUserSession(userToken, env);
-  if (user.valid) {
-    return {
-      kind: "user",
-      ownerId: ownerIdForUid(user.uid),
-      uid: user.uid,
-      email: user.email,
-      signInProvider: null,
-    };
-  }
-
-  // 잠금이 꺼진 로컬 데모에서는 예전처럼 모두 관리자로 취급한다(환경변수 0개로 동작).
-  if (!authConfig(env).locked) {
-    return { kind: "admin", ownerId: ADMIN_OWNER_ID };
-  }
-  return null;
-}
-
 export type AuthorizeReason = "ok" | "unauthenticated" | "session_revoked";
 
 export interface AuthorizeOutcome {
@@ -201,7 +172,7 @@ export interface AuthorizeOutcome {
 }
 
 /**
- * `resolvePrincipal` 과 같지만, 회원 세션이면 **서버 측 폐기 기준**까지 확인한다.
+ * 요청 주체 판별 + 회원 세션의 **서버 측 폐기 기준** 확인.
  *
  *   userSessionMeta/{uid}.revokedBefore > 토큰 iat  →  세션 폐기(401)
  *

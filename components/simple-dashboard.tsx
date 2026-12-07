@@ -313,9 +313,13 @@ export function SimpleDashboard() {
           <span className="mx-auto grid h-12 w-12 place-items-center rounded-2xl bg-accent-soft text-accent">
             <KeyRound className="h-6 w-6" />
           </span>
-          <h1 className="mt-4 text-lg font-bold">로그인이 필요합니다</h1>
+          <h1 className="mt-4 text-lg font-bold">
+            {session?.revoked ? "세션이 종료되었습니다" : "로그인이 필요합니다"}
+          </h1>
           <p className="mt-1 text-xs leading-relaxed text-muted">
-            내 키와 한도는 계정별로 따로 보관됩니다. 이메일·Google 중 편한 방법으로 시작하세요.
+            {session?.revoked
+              ? "모든 기기에서 로그아웃되어 이 기기의 세션이 서버에서 페기되었습니다. 계속하려면 다시 로그인하세요. 키와 한도는 그대로입니다."
+              : "내 키와 한도는 계정별로 따로 보관됩니다. 이메일·Google 중 편한 방법으로 시작하세요."}
           </p>
           <Link
             className="mt-5 inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-emerald-500 to-cyan-600 px-4 py-2.5 text-sm font-semibold text-white"

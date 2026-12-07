@@ -11,7 +11,7 @@ export const dynamic = "force-dynamic";
  * 기록에는 호출 본문·쿼리·API 키가 없다. 응답은 최신순이며 `limit` 은 1~50 으로 다듬는다.
  */
 export async function GET(request: Request): Promise<Response> {
-  const guard = requirePrincipal(request);
+  const guard = await requirePrincipal(request);
   if ("response" in guard) return guard.response;
 
   const url = new URL(request.url);
@@ -35,7 +35,7 @@ export async function GET(request: Request): Promise<Response> {
  * 남의 기록은 건드릴 방법이 없고(문서 ID 계산에 본인 ID 만 들어간다), 이미 빈 기록을 비워도 200 이다.
  */
 export async function DELETE(request: Request): Promise<Response> {
-  const guard = requirePrincipal(request);
+  const guard = await requirePrincipal(request);
   if ("response" in guard) return guard.response;
 
   const cleared = await clearMarketCallHistory(guard.principal.ownerId);

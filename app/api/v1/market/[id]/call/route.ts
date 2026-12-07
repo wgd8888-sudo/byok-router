@@ -25,7 +25,7 @@ const TIMEOUT_MS = 15_000;
  * 호출 결과는 호출자별 최근 이력에 남긴다(본문·키는 저장하지 않는다).
  */
 export async function POST(request: Request, context: RouteContext): Promise<Response> {
-  const guard = requirePrincipal(request);
+  const guard = await requirePrincipal(request);
   if ("response" in guard) return guard.response;
 
   const { id } = await context.params;

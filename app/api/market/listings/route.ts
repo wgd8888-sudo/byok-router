@@ -35,7 +35,7 @@ export async function GET(request: Request): Promise<Response> {
  * body: { name, description, category, endpointUrl, authMode?, creditsPerCall?, freeDailyLimit?, payoutUrl?, ... }
  */
 export async function POST(request: Request): Promise<Response> {
-  const guard = requirePrincipal(request);
+  const guard = await requirePrincipal(request);
   if ("response" in guard) return guard.response;
 
   const body = await readJsonBody(request);

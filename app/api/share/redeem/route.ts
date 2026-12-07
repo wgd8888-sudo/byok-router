@@ -12,7 +12,7 @@ export const dynamic = "force-dynamic";
  * 한도 안에서 쓸 수 있다. 코드는 로그인한 사람만 쓸 수 있다(익명 호출 차단).
  */
 export async function POST(request: Request): Promise<Response> {
-  const guard = requirePrincipal(request);
+  const guard = await requirePrincipal(request);
   if ("response" in guard) return guard.response;
 
   const body = await readJsonBody(request);

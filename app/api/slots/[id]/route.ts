@@ -10,7 +10,7 @@ export const dynamic = "force-dynamic";
 type RouteContext = { params: Promise<{ id: string }> };
 
 export async function GET(request: Request, context: RouteContext): Promise<Response> {
-  const guard = requirePrincipal(request);
+  const guard = await requirePrincipal(request);
   if ("response" in guard) return guard.response;
 
   const { id } = await context.params;
@@ -24,7 +24,7 @@ export async function GET(request: Request, context: RouteContext): Promise<Resp
 }
 
 export async function PATCH(request: Request, context: RouteContext): Promise<Response> {
-  const guard = requirePrincipal(request);
+  const guard = await requirePrincipal(request);
   if ("response" in guard) return guard.response;
 
   const { id } = await context.params;
@@ -67,7 +67,7 @@ export async function PATCH(request: Request, context: RouteContext): Promise<Re
 }
 
 export async function DELETE(request: Request, context: RouteContext): Promise<Response> {
-  const guard = requirePrincipal(request);
+  const guard = await requirePrincipal(request);
   if ("response" in guard) return guard.response;
 
   const { id } = await context.params;

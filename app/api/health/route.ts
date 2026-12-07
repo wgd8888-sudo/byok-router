@@ -61,6 +61,7 @@ export async function GET(): Promise<Response> {
         "/api/market/listings/mine",
         "/api/market/history (GET·DELETE)",
         "/api/v1/market/:id/call",
+        "/api/auth/logout-all",
       ],
       note: auth.locked
         ? "BYOK_ADMIN_PASSWORD 가 설정되어 관리자 세션 없이는 보호된 API 가 401 을 반환합니다."
@@ -86,6 +87,8 @@ export async function GET(): Promise<Response> {
         "credits + free daily limit, no payment collection; in-app call console (/market); per-caller call history (no body/keys, clearable)",
       audit:
         "hash chain with per-tenant actor labels (hashed, no uid); /api/v1/audit?owner=me|t_… — admin: all or one tenant, member: own tenant only",
+      sessions:
+        "stateless HMAC user sessions + server-side revocation (userSessionMeta/{uid}.revokedBefore, 15s read cache): POST /api/auth/logout-all invalidates every earlier token; admin sessions are cookie-clear only",
     },
     providers: PROVIDER_LIST.map((provider) => ({
       id: provider.id,

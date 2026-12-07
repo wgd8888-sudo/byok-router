@@ -9,6 +9,7 @@ import {
   KeyRound,
   LoaderCircle,
   LogOut,
+  MonitorX,
   Plus,
   RefreshCw,
   Share2,
@@ -26,6 +27,8 @@ import type { ApiCategory, AuthMode, PublicSlot } from "@/src/lib/types";
 interface SessionPayload {
   kind: "admin" | "user" | null;
   authenticated: boolean;
+  revoked?: boolean;
+  revocable?: boolean;
   principal: { kind: string; ownerId: string; uid: string | null; email: string | null } | null;
   locked: boolean;
   demoMode: boolean;
@@ -88,6 +91,10 @@ export function SimpleDashboard() {
   const [invites, setInvites] = useState<InviteRow[]>([]);
   const [createdCode, setCreatedCode] = useState<string | null>(null);
   const [shareBusy, setShareBusy] = useState(false);
+
+  const [confirmAllDevices, setConfirmAllDevices] = useState(false);
+  const [allDevicesBusy, setAllDevicesBusy] = useState(false);
+  const [allDevicesNotice, setAllDevicesNotice] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
 
   const providersForCategory = useMemo(
     () => PROVIDER_LIST.filter((provider) => provider.category === category),
@@ -254,6 +261,43 @@ export function SimpleDashboard() {
     window.location.href = "/";
   }
 
+  /**
+   * 모든 기기 로그아웃 — 서버가 이 시각 이전에 발급된 세션을 모두 폐기한다.
+   * 이 브라우저의 Firebase 로그인도 함께 정리하고 첫 화면으로 돌아간다.
+   */
+  async function logoutAllDevices() {
+    setAllDevicesBusy(true);
+    setAllDevicesNotice(null);
+    try {
+      const response = await fetch("/api/auth/logout-all", { method: "POST" });
+      const data = (await response.json().catch(() => null)) as
+        | { ok?: boolean; scope?: string; changed?: boolean; revokedBeforeIso?: string; note?: string; error?: { message?: string } }
+        | null;
+      if (!response.ok) {
+        setAllDevicesNotice({
+          kind: "error",
+          text: data?.error?.message ?? "세션을 폐기하지 못했습니다. 잠시 후 다시 시도해 주세요.",
+        });
+        return;
+      }
+      await firebaseSignOutClient().catch(() => null);
+      setAllDevicesNotice({
+        kind: "ok",
+        text:
+          data?.scope === "user"
+            ? `모든 기기에서 로그아웃했습니다.${data.revokedBeforeIso ? ` 기준 ${data.revokedBeforeIso.replace("T", " ").slice(0, 19)} UTC 이전 세션이 폐기됐습니다.` : ""} 이 브라우저도 정리됩니다.`
+            : data?.note ?? "이 브라우저의 세션 쿠키를 지웠습니다.",
+      });
+      window.setTimeout(() => {
+        window.location.href = "/";
+      }, 1400);
+    } catch {
+      setAllDevicesNotice({ kind: "error", text: "네트워크 오류로 세션을 폐기하지 못했습니다." });
+    } finally {
+      setAllDevicesBusy(false);
+    }
+  }
+
   if (loading && !session) {
     return (
       <div className="mx-auto flex max-w-5xl items-center justify-center gap-2 px-5 py-24 text-sm text-muted">
@@ -296,10 +340,24 @@ export function SimpleDashboard() {
           <p className="mt-1 text-xs text-muted">
             {session.principal?.kind === "user"
               ? "내가 등록한 키만 보이고, 호출 한도는 이 계정 안에서만 셉니다."
-              : "관리자 세션입니다. 전체 슬롯·감사 로그는 고급 콘솔에서 볼 수 있습니다."}
+              : "관리자 세션입니다. 전체 슬롯·감사 로그는 고급 콘솔에서 볼 수 있습니다. 회원 계정으로 로그인하면 '모든 기기에서 로그아웃'을 쓸 수 있습니다."}
           </p>
         </div>
         <div className="flex items-center gap-2">
+          {session.revocable ? (
+            <button
+              className="inline-flex items-center gap-1.5 rounded-xl border border-line bg-panel px-3 py-2 text-xs text-muted hover:border-bad/40 hover:text-bad disabled:opacity-50"
+              disabled={allDevicesBusy}
+              onClick={() => {
+                setAllDevicesNotice(null);
+                setConfirmAllDevices(true);
+              }}
+              title="다른 기기에 로그인한 세션까지 한 번에 끊습니다"
+              type="button"
+            >
+              <MonitorX className="h-3.5 w-3.5" /> 모든 기기에서 로그아웃
+            </button>
+          ) : null}
           <button
             className="inline-flex items-center gap-1.5 rounded-xl border border-line bg-panel px-3 py-2 text-xs text-muted hover:text-ink"
             onClick={() => void load()}
@@ -316,6 +374,48 @@ export function SimpleDashboard() {
           </button>
         </div>
       </div>
+
+      {confirmAllDevices && session.revocable ? (
+        <section className="mb-5 rounded-2xl border border-warn/40 bg-warn-soft px-4 py-3">
+          <p className="flex items-center gap-2 text-sm font-semibold text-ink">
+            <MonitorX className="h-4 w-4 text-warn" /> 지금 로그인된 모든 기기에서 로그아웃할까요?
+          </p>
+          <p className="mt-1 text-[11px] leading-relaxed text-muted">
+            이 시각 이전에 발급된 세션이 서버에서 폐기됩니다. 이 브라우저도 로그아웃되고, 다른 기기에서는 다시
+            로그인해야 합니다. 키와 한도는 그대로 남습니다.
+          </p>
+          <div className="mt-2 flex flex-wrap gap-2">
+            <button
+              className="inline-flex items-center gap-1.5 rounded-xl border border-bad/40 bg-bad-soft px-3 py-2 text-xs font-semibold text-bad disabled:opacity-60"
+              disabled={allDevicesBusy}
+              onClick={() => void logoutAllDevices()}
+              type="button"
+            >
+              {allDevicesBusy ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <MonitorX className="h-3.5 w-3.5" />}
+              {allDevicesBusy ? "폐기하는 중…" : "모든 기기 로그아웃"}
+            </button>
+            <button
+              className="rounded-xl border border-line bg-panel px-3 py-2 text-xs text-muted hover:text-ink disabled:opacity-50"
+              disabled={allDevicesBusy}
+              onClick={() => setConfirmAllDevices(false)}
+              type="button"
+            >
+              취소
+            </button>
+          </div>
+          {allDevicesNotice ? (
+            <p
+              className={`mt-2 rounded-lg border px-3 py-2 text-[11px] ${
+                allDevicesNotice.kind === "ok"
+                  ? "border-accent/30 bg-accent-soft text-accent"
+                  : "border-bad/30 bg-bad-soft text-bad"
+              }`}
+            >
+              {allDevicesNotice.text}
+            </p>
+          ) : null}
+        </section>
+      ) : null}
 
       {error ? (
         <p className="mb-4 flex items-center gap-2 rounded-xl border border-bad/30 bg-bad-soft px-4 py-2.5 text-xs text-bad">

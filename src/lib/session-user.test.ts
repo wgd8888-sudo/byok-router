@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { SESSION_COOKIE, issueSession, sessionCookie } from "./auth";
 import {
   USER_SESSION_COOKIE,
+  authorizeRequest,
   isValidUid,
   issueUserSession,
   ownerIdForUid,
@@ -116,10 +117,31 @@ describe("principal resolution", () => {
   });
 
   it("가드가 미로그인 요청에 401 을 만든다", async () => {
-    const guard = requirePrincipal(request(), ENV);
+    const guard = await requirePrincipal(request(), ENV);
     expect("response" in guard).toBe(true);
     if ("response" in guard) {
       expect(guard.response.status).toBe(401);
     }
+  });
+
+  it("authorizeRequest 는 관리자·회원을 구분하고 비로그인을 401 로 만든다", async () => {
+    const admin = issueSession(ENV, fresh());
+    const adminOutcome = await authorizeRequest(
+      request([[SESSION_COOKIE, encodeURIComponent(admin.token)]]),
+      ENV,
+    );
+    expect(adminOutcome).toMatchObject({ reason: "ok", principal: { kind: "admin" } });
+
+    const user = issueUserSession("uid-xyz", "a@b.c", ENV, fresh());
+    const userOutcome = await authorizeRequest(
+      request([[USER_SESSION_COOKIE, encodeURIComponent(user.token)]]),
+      ENV,
+    );
+    expect(userOutcome).toMatchObject({
+      reason: "ok",
+      principal: { kind: "user", ownerId: "u_uid-xyz" },
+    });
+
+    expect(await authorizeRequest(request(), ENV)).toMatchObject({ principal: null, reason: "unauthenticated" });
   });
 });

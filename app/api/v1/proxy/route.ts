@@ -13,7 +13,7 @@ export const dynamic = "force-dynamic";
  * 키 원문·암호문·지문은 절대 포함되지 않는다.
  */
 export async function POST(request: Request): Promise<Response> {
-  const guard = requirePrincipal(request);
+  const guard = await requirePrincipal(request);
   if ("response" in guard) return guard.response;
 
   const body = await readJsonBody(request);

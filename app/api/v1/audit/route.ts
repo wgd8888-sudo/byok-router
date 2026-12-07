@@ -13,7 +13,7 @@ export const dynamic = "force-dynamic";
  * 체인 검증(`chain.scope: "global"`)은 필터와 무관하게 보관된 전체 체인을 대상으로 한다.
  */
 export async function GET(request: Request): Promise<Response> {
-  const guard = requirePrincipal(request);
+  const guard = await requirePrincipal(request);
   if ("response" in guard) return guard.response;
 
   const principal = guard.principal;

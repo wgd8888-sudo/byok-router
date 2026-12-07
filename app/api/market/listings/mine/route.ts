@@ -6,7 +6,7 @@ export const dynamic = "force-dynamic";
 
 /** GET /api/market/listings/mine — 내가 올린 API 와 사용량·예상 수익 지표. */
 export async function GET(request: Request): Promise<Response> {
-  const guard = requirePrincipal(request);
+  const guard = await requirePrincipal(request);
   if ("response" in guard) return guard.response;
 
   const listings = await listListingsByOwner(guard.principal.ownerId);

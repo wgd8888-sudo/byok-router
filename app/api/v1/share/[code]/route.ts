@@ -20,7 +20,7 @@ type RouteContext = { params: Promise<{ code: string }> };
  *  3) 허용 카테고리 + 일일 호출 한도 안이다.
  */
 export async function POST(request: Request, context: RouteContext): Promise<Response> {
-  const guard = requirePrincipal(request);
+  const guard = await requirePrincipal(request);
   if ("response" in guard) return guard.response;
 
   const { code } = await context.params;

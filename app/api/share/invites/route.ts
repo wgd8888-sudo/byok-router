@@ -10,7 +10,7 @@ const CATEGORIES: ApiCategory[] = ["ai", "maps", "public-data", "search", "custo
 
 /** GET /api/share/invites — 내가 만든 초대 목록(코드 원문은 만들 때 한 번만 보인다). */
 export async function GET(request: Request): Promise<Response> {
-  const guard = requirePrincipal(request);
+  const guard = await requirePrincipal(request);
   if ("response" in guard) return guard.response;
 
   const invites = await listShareInvites(guard.principal.ownerId);
@@ -46,7 +46,7 @@ export async function GET(request: Request): Promise<Response> {
  * body: { label, slotIds: string[]|"all", categories: ApiCategory[], perDayCalls, ttlDays }
  */
 export async function POST(request: Request): Promise<Response> {
-  const guard = requirePrincipal(request);
+  const guard = await requirePrincipal(request);
   if ("response" in guard) return guard.response;
 
   const body = await readJsonBody(request);

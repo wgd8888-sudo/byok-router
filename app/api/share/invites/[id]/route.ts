@@ -8,7 +8,7 @@ type RouteContext = { params: Promise<{ id: string }> };
 
 /** DELETE /api/share/invites/[id] — 내가 만든 초대를 폐기한다. */
 export async function DELETE(request: Request, context: RouteContext): Promise<Response> {
-  const guard = requirePrincipal(request);
+  const guard = await requirePrincipal(request);
   if ("response" in guard) return guard.response;
 
   const { id } = await context.params;

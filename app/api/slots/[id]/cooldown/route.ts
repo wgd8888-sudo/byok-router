@@ -12,7 +12,7 @@ type RouteContext = { params: Promise<{ id: string }> };
 
 /** 쿨다운 강제 해제. 자동 복구 전에 운영자가 직접 되돌릴 때 쓴다. */
 export async function DELETE(request: Request, context: RouteContext): Promise<Response> {
-  const guard = requirePrincipal(request);
+  const guard = await requirePrincipal(request);
   if ("response" in guard) return guard.response;
 
   const { id } = await context.params;

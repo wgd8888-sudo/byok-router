@@ -8,7 +8,7 @@ type RouteContext = { params: Promise<{ id: string }> };
 
 /** PATCH /api/market/listings/[id] — 내 목록을 공개/일시중지한다. */
 export async function PATCH(request: Request, context: RouteContext): Promise<Response> {
-  const guard = requirePrincipal(request);
+  const guard = await requirePrincipal(request);
   if ("response" in guard) return guard.response;
 
   const { id } = await context.params;
@@ -27,7 +27,7 @@ export async function PATCH(request: Request, context: RouteContext): Promise<Re
 
 /** DELETE /api/market/listings/[id] — 내 목록을 내린다. */
 export async function DELETE(request: Request, context: RouteContext): Promise<Response> {
-  const guard = requirePrincipal(request);
+  const guard = await requirePrincipal(request);
   if ("response" in guard) return guard.response;
 
   const { id } = await context.params;

@@ -157,7 +157,8 @@ export type AuditEvent =
   | "proxy.failed"
   | "proxy.blocked"
   | "proxy.ssrf_blocked"
-  | "proxy.ratelimit";
+  | "proxy.ratelimit"
+  | "session.revoke_all";
 
 export interface AuditEntry {
   seq: number;

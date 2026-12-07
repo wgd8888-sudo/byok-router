@@ -1,8 +1,8 @@
 {
   "name": "byok-router",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "private": true,
-  "description": "BYOK personal API key / quota router — envelope-encrypted keys, adaptive hybrid routing, multi-tenant auth, team sharing, legal API marketplace (v0.2) — call console, clearable call history, daily share usage, filtered market, SEO, tenant-filtered audit chain",
+  "description": "BYOK personal API key / quota router — envelope-encrypted keys, adaptive hybrid routing, multi-tenant auth, team sharing, legal API marketplace (v0.2) — call console, clearable call history, daily share usage, filtered market, SEO, tenant-filtered audit chain, server-side session revocation (logout-all)",
   "scripts": {
     "dev": "next dev",
     "build": "next build",

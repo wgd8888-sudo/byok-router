@@ -7,12 +7,21 @@
  *
  * 쿠키에는 uid·이메일·만료시각만 들어가고, Firebase 토큰 자체는 저장하지 않는다.
  * 관리자 세션(`byok_admin_session`)은 그대로 유지되며, 두 세션이 함께 있으면 관리자로 본다.
+ *
+ * 회원 세션은 `userSessionMeta/{uid}.revokedBefore` 로 서버 측 폐기가 가능하다(session-revocation.ts).
+ * 그래서 보호 API 는 `requirePrincipal`(async) 을 써야 하며, 서명만 보는 `resolvePrincipal` 은
+ * 폐기를 확인하지 않는다는 점을 기억해야 한다.
  */
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { NextResponse } from "next/server";
 import { SESSION_COOKIE, authConfig, readCookie, verifySession, sessionKeyFor } from "./auth";
 import { jsonError } from "./http";
 import { ADMIN_OWNER_ID } from "./repository";
+import {
+  isSessionRevoked,
+  loadSessionRevocation,
+  type RevocationOptions,
+} from "./session-revocation";
 
 export const USER_SESSION_COOKIE = "byok_user_session";
 export const USER_SESSION_TTL_SECONDS = 60 * 60 * 24 * 7; // 7일
@@ -182,14 +191,86 @@ export function resolvePrincipal(
   return null;
 }
 
+export type AuthorizeReason = "ok" | "unauthenticated" | "session_revoked";
+
+export interface AuthorizeOutcome {
+  principal: Principal | null;
+  reason: AuthorizeReason;
+  /** `session_revoked` 일 때 서버에 저장된 폐기 기준(epoch 초). */
+  revokedBefore?: number;
+}
+
+/**
+ * `resolvePrincipal` 과 같지만, 회원 세션이면 **서버 측 폐기 기준**까지 확인한다.
+ *
+ *   userSessionMeta/{uid}.revokedBefore > 토큰 iat  →  세션 폐기(401)
+ *
+ * 관리자 세션은 서버 저장소가 없는 12시간 무상태 토큰이라 그대로 둔다(로그아웃은 쿠키 삭제).
+ * 저장소 조회가 실패하면 통과 쪽으로 처리한다(session-revocation.ts 주석 참고).
+ */
+export async function authorizeRequest(
+  request: Request,
+  env: NodeJS.ProcessEnv = process.env,
+  options: RevocationOptions = {},
+): Promise<AuthorizeOutcome> {
+  const cookie = request.headers.get("cookie");
+  const adminToken = readCookie(cookie, SESSION_COOKIE);
+  if (verifySession(adminToken, env).valid) {
+    return { principal: { kind: "admin", ownerId: ADMIN_OWNER_ID }, reason: "ok" };
+  }
+
+  const userToken = readCookie(cookie, USER_SESSION_COOKIE);
+  const user = verifyUserSession(userToken, env, options.now);
+  if (user.valid) {
+    const revocation = await loadSessionRevocation(user.uid, options);
+    if (isSessionRevoked(user.issuedAt, revocation.revokedBefore)) {
+      return { principal: null, reason: "session_revoked", revokedBefore: revocation.revokedBefore };
+    }
+    return {
+      principal: {
+        kind: "user",
+        ownerId: ownerIdForUid(user.uid),
+        uid: user.uid,
+        email: user.email,
+        signInProvider: null,
+      },
+      reason: "ok",
+    };
+  }
+
+  if (!authConfig(env).locked) {
+    return { principal: { kind: "admin", ownerId: ADMIN_OWNER_ID }, reason: "ok" };
+  }
+  return { principal: null, reason: "unauthenticated" };
+}
+
 export type PrincipalGuard =
   | { principal: Principal }
   | { response: NextResponse };
 
-/** 보호된 API 가드. 세션이 없거나 만료면 401 응답을 담아 돌려준다. */
-export function requirePrincipal(request: Request, env: NodeJS.ProcessEnv = process.env): PrincipalGuard {
-  const principal = resolvePrincipal(request, env);
-  if (principal) return { principal };
+/**
+ * 보호된 API 가드. 세션이 없거나 만료면 401, 서버에서 폐기된 회원 세션이면 401(`session_revoked`)과
+ * 함께 그 쿠키를 지운다(브라우저가 죽은 세션을 계속 보내지 않도록).
+ */
+export async function requirePrincipal(
+  request: Request,
+  env: NodeJS.ProcessEnv = process.env,
+  options: RevocationOptions = {},
+): Promise<PrincipalGuard> {
+  const outcome = await authorizeRequest(request, env, options);
+  if (outcome.principal) return { principal: outcome.principal };
+
+  if (outcome.reason === "session_revoked") {
+    const response = jsonError(
+      401,
+      "session_revoked",
+      "이 계정의 세션이 서버에서 폐기되었습니다(모든 기기에서 로그아웃). 다시 로그인하세요.",
+      { authenticated: false, locked: true, reason: "session_revoked" },
+    );
+    response.headers.append("set-cookie", clearedUserSessionCookie(env));
+    return { response };
+  }
+
   return {
     response: jsonError(
       401,

@@ -88,7 +88,7 @@ export async function GET(): Promise<Response> {
       audit:
         "hash chain with per-tenant actor labels (hashed, no uid); /api/v1/audit?owner=me|t_… — admin: all or one tenant, member: own tenant only",
       sessions:
-        "stateless HMAC user sessions + server-side revocation (userSessionMeta/{uid}.revokedBefore, 15s read cache): POST /api/auth/logout-all invalidates every earlier token; admin sessions are cookie-clear only",
+        "stateless HMAC user sessions + server-side revocation (userSessionMeta/{uid}.revokedBefore, 15s read cache): POST /api/auth/logout-all invalidates every earlier token and best-effort revokes Firebase IDP refresh tokens (Identity Toolkit accounts:update validSince) — router revocation always wins, idpRevoked/idpReason report the IDP outcome; admin sessions are cookie-clear only",
     },
     providers: PROVIDER_LIST.map((provider) => ({
       id: provider.id,

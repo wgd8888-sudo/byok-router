@@ -11,6 +11,12 @@ import { createSign } from "node:crypto";
 
 export const GOOGLE_TOKEN_URI = "https://oauth2.googleapis.com/token";
 export const FIRESTORE_SCOPE = "https://www.googleapis.com/auth/datastore";
+/**
+ * Firebase Auth(Identity Toolkit) 관리 호출용 최소 권한 스코프.
+ * `accounts:update`(refresh token 폐기) 만 필요하고 Firestore 스코프로는 403 이 난다.
+ * (`cloud-platform` 도 동작하지만 훨씬 넓은 권한이라 쓰지 않는다.)
+ */
+export const IDENTITY_TOOLKIT_SCOPE = "https://www.googleapis.com/auth/identitytoolkit";
 const JWT_LIFETIME_SECONDS = 3600;
 const REFRESH_MARGIN_MS = 60_000;
 
@@ -146,15 +152,27 @@ export function signJwtRs256(
   return `${signingInput}.${base64UrlEncode(signature)}`;
 }
 
-/** OAuth2 JWT 베어러 흐름의 assertion 을 만든다. */
+/**
+ * Google OAuth 스코프 문자열인지 검사한다(환경변수로 받은 값을 그대로 서명에 넣지 않도록).
+ * `openid`·`email` 처럼 짧은 별칭도 받아들인다.
+ */
+export function isValidGoogleScope(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const scope = value.trim();
+  if (scope.length === 0 || scope.length > 200 || /\s/.test(scope)) return false;
+  return /^(https:\/\/www\.googleapis\.com\/auth\/[A-Za-z0-9._-]+|openid|email|profile)$/.test(scope);
+}
+
+/** OAuth2 JWT 베어러 흐름의 assertion 을 만든다. `scope` 로 Firestore 외 API 도 호출할 수 있다. */
 export function serviceAccountAssertion(
   account: ServiceAccount,
   nowSeconds = Math.floor(Date.now() / 1000),
+  scope: string = FIRESTORE_SCOPE,
 ): string {
   return signJwtRs256(
     {
       iss: account.client_email,
-      scope: FIRESTORE_SCOPE,
+      scope: isValidGoogleScope(scope) ? scope : FIRESTORE_SCOPE,
       aud: account.token_uri ?? GOOGLE_TOKEN_URI,
       iat: nowSeconds,
       exp: nowSeconds + JWT_LIFETIME_SECONDS,
@@ -196,6 +214,8 @@ function inflightTokens(): Map<string, Promise<AccessTokenResult>> {
 export interface AccessTokenOptions {
   fetchImpl?: typeof fetch;
   now?: number;
+  /** 요청할 OAuth 스코프(기본 datastore). 스코프가 다르면 캐시도 따로 둔다. */
+  scope?: string;
 }
 
 /**
@@ -207,7 +227,9 @@ export async function getAccessToken(
   options: AccessTokenOptions = {},
 ): Promise<AccessTokenResult> {
   const now = options.now ?? Date.now();
-  const cacheKey = account.client_email;
+  const scope = isValidGoogleScope(options.scope) ? options.scope.trim() : FIRESTORE_SCOPE;
+  // 스코프마다 토큰이 다르다 — 같은 이메일이라도 캐시 키를 분리한다.
+  const cacheKey = `${account.client_email}|${scope}`;
   const cached = tokenCache().get(cacheKey);
   if (cached && cached.expiresAt - REFRESH_MARGIN_MS > now) {
     return { accessToken: cached.accessToken, expiresAt: cached.expiresAt, cached: true };
@@ -218,7 +240,7 @@ export async function getAccessToken(
 
   const task = (async (): Promise<AccessTokenResult> => {
     const fetchImpl = options.fetchImpl ?? fetch;
-    const assertion = serviceAccountAssertion(account, Math.floor(now / 1000));
+    const assertion = serviceAccountAssertion(account, Math.floor(now / 1000), scope);
     const body = new URLSearchParams({
       grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
       assertion,

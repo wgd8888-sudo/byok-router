@@ -20,6 +20,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { FormEvent } from "react";
 import { firebaseSignOutClient } from "@/src/lib/firebase-client";
+import { logoutAllMessage, type LogoutAllResultLike } from "@/src/lib/logout-all-message";
 import { CATEGORY_META, CATEGORY_ORDER, PROVIDER_LIST, getProvider } from "@/src/lib/providers";
 import { resolveShareSlotIds, summarizeShareScope, toggleSelected, type ShareScopeMode } from "@/src/lib/share-scope";
 import type { ApiCategory, AuthMode, PublicSlot } from "@/src/lib/types";
@@ -271,7 +272,7 @@ export function SimpleDashboard() {
     try {
       const response = await fetch("/api/auth/logout-all", { method: "POST" });
       const data = (await response.json().catch(() => null)) as
-        | { ok?: boolean; scope?: string; changed?: boolean; revokedBeforeIso?: string; note?: string; error?: { message?: string } }
+        | (LogoutAllResultLike & { ok?: boolean; error?: { message?: string } })
         | null;
       if (!response.ok) {
         setAllDevicesNotice({
@@ -281,13 +282,7 @@ export function SimpleDashboard() {
         return;
       }
       await firebaseSignOutClient().catch(() => null);
-      setAllDevicesNotice({
-        kind: "ok",
-        text:
-          data?.scope === "user"
-            ? `모든 기기에서 로그아웃했습니다.${data.revokedBeforeIso ? ` 기준 ${data.revokedBeforeIso.replace("T", " ").slice(0, 19)} UTC 이전 세션이 폐기됐습니다.` : ""} 이 브라우저도 정리됩니다.`
-            : data?.note ?? "이 브라우저의 세션 쿠키를 지웠습니다.",
-      });
+      setAllDevicesNotice({ kind: "ok", text: logoutAllMessage(data) });
       window.setTimeout(() => {
         window.location.href = "/";
       }, 1400);
@@ -318,7 +313,7 @@ export function SimpleDashboard() {
           </h1>
           <p className="mt-1 text-xs leading-relaxed text-muted">
             {session?.revoked
-              ? "모든 기기에서 로그아웃되어 이 기기의 세션이 서버에서 페기되었습니다. 계속하려면 다시 로그인하세요. 키와 한도는 그대로입니다."
+              ? "모든 기기에서 로그아웃되어 이 기기의 세션이 서버에서 폐기되었습니다. 계속하려면 다시 로그인하세요. 키와 한도는 그대로입니다."
               : "내 키와 한도는 계정별로 따로 보관됩니다. 이메일·Google 중 편한 방법으로 시작하세요."}
           </p>
           <Link
@@ -356,7 +351,7 @@ export function SimpleDashboard() {
                 setAllDevicesNotice(null);
                 setConfirmAllDevices(true);
               }}
-              title="다른 기기에 로그인한 세션까지 한 번에 끊습니다"
+              title="다른 기기의 라우터 세션과 Firebase 로그인까지 한 번에 끊습니다"
               type="button"
             >
               <MonitorX className="h-3.5 w-3.5" /> 모든 기기에서 로그아웃
@@ -385,8 +380,9 @@ export function SimpleDashboard() {
             <MonitorX className="h-4 w-4 text-warn" /> 지금 로그인된 모든 기기에서 로그아웃할까요?
           </p>
           <p className="mt-1 text-[11px] leading-relaxed text-muted">
-            이 시각 이전에 발급된 세션이 서버에서 폐기됩니다. 이 브라우저도 로그아웃되고, 다른 기기에서는 다시
-            로그인해야 합니다. 키와 한도는 그대로 남습니다.
+            이 시각 이전에 발급된 세션이 서버에서 폐기되고, Firebase 로그인 세션도 함께 끊습니다(관리 자격증명이
+            설정된 경우). 이 브라우저도 로그아웃되고, 다른 기기에서는 다시 로그인해야 합니다. 키와 한도는 그대로
+            남습니다.
           </p>
           <div className="mt-2 flex flex-wrap gap-2">
             <button

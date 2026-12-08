@@ -1,22 +1,33 @@
 import { appendAudit, auditActorLabel } from "@/src/lib/audit";
 import { clearedSessionCookie } from "@/src/lib/auth";
+import { revokeFirebaseIdpSessions, type IdpRevokeResult } from "@/src/lib/firebase-idp-revocation";
 import { jsonError, jsonOk } from "@/src/lib/http";
 import { revokeAllSessions } from "@/src/lib/session-revocation";
 import { authorizeRequest, clearedUserSessionCookie } from "@/src/lib/session-user";
 
 export const dynamic = "force-dynamic";
 
+/** 감사 로그에 남길 idp 결과 문구 — uid·토큰은 넣지 않는다. */
+function idpAuditNote(idp: IdpRevokeResult): string {
+  const base = `idp ${idp.reason}${idp.revoked ? "(끊음)" : "(유지)"}`;
+  return idp.code ? `${base} ${idp.code}` : base;
+}
+
 /**
  * POST /api/auth/logout-all
  *
  * 회원 세션을 **서버에서** 폐기한다 — `userSessionMeta/{uid}.revokedBefore` 를 지금으로 올리면
- * 그 이전에 발급된 모든 `byok_user_session` 쿠키가 401 이 된다(다른 기기 포함). 이 브라우저 쿠키도 지운다.
+ * 그 이전에 발급된 모든 `byok_user_session` 쿠키가 401 이 된다(다른 기기 포함).
+ *
+ * 이어서 Firebase Auth(IDP) 세션도 **best-effort** 로 끊는다(`accounts:update` validSince).
+ * 라우터 세션 폐기가 우선이며, IDP 호출이 실패하거나 자격증명이 없어도 이 요청은 200 을 돌려주고
+ * `idpRevoked: false` + `idpReason` 으로 정직하게 알린다.
  *
  * 관리자 세션은 12시간 무상태 토큰이라 서버 저장소가 없다. 그래서 관리자로 호출하면 이 브라우저의
- * 쿠키만 지우고 그 사실을 `scope: "admin"` 으로 정직하게 알린다.
+ * 쿠키만 지우고 그 사실을 `scope: "admin"` 으로 알린다(회원이 아니므로 IDP 폐기 대상도 아니다).
  *
- * 주의: 이 라우터의 세션만 폐기한다. 기기 브라우저에 남은 Firebase 로그인 자체는 그 기기에서
- * `signOut` 해야 정리된다(앱은 이 호출 뒤 Firebase 로그아웃도 함께 수행한다).
+ * 주의: 현재 기기의 Firebase ID 토큰은 만료 전(최대 1시간)까지 유효하다. refresh token 이 끊기므로
+ * 그 뒤로는 갱신이 실패해 다시 로그인해야 한다.
  */
 export async function POST(request: Request): Promise<Response> {
   const env = process.env;
@@ -29,8 +40,13 @@ export async function POST(request: Request): Promise<Response> {
             authenticated: false,
             locked: true,
             reason: "session_revoked",
+            idpRevoked: false,
           })
-        : jsonError(401, "auth_required", "로그인이 필요합니다.", { authenticated: false, locked: true });
+        : jsonError(401, "auth_required", "로그인이 필요합니다.", {
+            authenticated: false,
+            locked: true,
+            idpRevoked: false,
+          });
     response.headers.append("set-cookie", clearedUserSessionCookie(env));
     return response;
   }
@@ -42,6 +58,8 @@ export async function POST(request: Request): Promise<Response> {
       sessionsRevoked: false,
       currentDeviceCleared: true,
       revokedBefore: null,
+      idpRevoked: false,
+      idpReason: "admin_session",
       note: "관리자 세션은 서버에 저장되지 않는 12시간 토큰이라 다른 기기의 세션을 폐기할 수 없습니다. 이 브라우저의 쿠키만 지웠습니다.",
     });
     response.headers.append("set-cookie", clearedSessionCookie(env));
@@ -57,15 +75,18 @@ export async function POST(request: Request): Promise<Response> {
       503,
       "revocation_store_unavailable",
       "세션 폐기 기록을 저장하지 못했습니다. 잠시 후 다시 시도해 주세요. (지금은 아무 세션도 폐기되지 않았습니다.)",
-      { authenticated: true, sessionsRevoked: false },
+      { authenticated: true, sessionsRevoked: false, idpRevoked: false },
     );
   }
+
+  // 라우터 세션 폐기는 이미 확정. IDP 폐기는 그 위에 얹는 보강이라 실패해도 여기서 멈추지 않는다.
+  const idp = await revokeFirebaseIdpSessions(principal.uid, result.revokedBefore, { env });
 
   appendAudit({
     event: "session.revoke_all",
     actor: auditActorLabel(principal.ownerId),
     status: 200,
-    note: `모든 기기 로그아웃 · 기준 ${new Date(result.revokedBefore * 1000).toISOString()}`,
+    note: `모든 기기 로그아웃 · 기준 ${new Date(result.revokedBefore * 1000).toISOString()} · ${idpAuditNote(idp)}`,
   });
 
   const response = jsonOk({
@@ -77,7 +98,14 @@ export async function POST(request: Request): Promise<Response> {
     revokedBeforeIso: new Date(result.revokedBefore * 1000).toISOString(),
     /** 이번 호출로 기준이 올라갔는지(이미 더 최근 폐기가 있었으면 false). */
     changed: result.changed,
-    note: "이 시각 이전에 발급된 모든 세션이 폐기되었습니다. 각 기기에서는 다시 로그인해야 합니다.",
+    /** Firebase 로그인(IDP) 세션까지 끊겼는지 — best-effort 결과. */
+    idpRevoked: idp.revoked,
+    idpReason: idp.reason,
+    ...(idp.status ? { idpStatus: idp.status } : {}),
+    ...(idp.code ? { idpCode: idp.code } : {}),
+    note: idp.revoked
+      ? "이 시각 이전에 발급된 모든 세션이 폐기되었고, Firebase 로그인 세션(refresh token)도 끊었습니다. 각 기기에서는 다시 로그인해야 합니다."
+      : "이 시각 이전에 발급된 라우터 세션이 모두 폐기되었습니다. Firebase 로그인 세션까지는 끊지 못했으니, 각 기기에서 로그아웃하거나 새로 로그인해야 이 라우터가 다시 막습니다.",
   });
   response.headers.append("set-cookie", clearedUserSessionCookie(env));
   response.headers.append("set-cookie", clearedSessionCookie(env));

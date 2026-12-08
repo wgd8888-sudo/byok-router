@@ -2,9 +2,11 @@ import { generateKeyPairSync, verify as verifySignature } from "node:crypto";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   GOOGLE_TOKEN_URI,
+  IDENTITY_TOOLKIT_SCOPE,
   ServiceAccountError,
   firestoreAuthMode,
   getAccessToken,
+  isValidGoogleScope,
   parseServiceAccount,
   resetAccessTokenCacheForTests,
   serviceAccountAssertion,
@@ -136,6 +138,24 @@ describe("RS256 JWT signing", () => {
     expect(claims.iat).toBe(1_700_000_000);
     expect(Number(claims.exp) - Number(claims.iat)).toBe(3600);
   });
+
+  it("signs other Google scopes when asked (identitytoolkit for Firebase Auth admin calls)", () => {
+    const assertion = serviceAccountAssertion(ACCOUNT, 1_700_000_000, IDENTITY_TOOLKIT_SCOPE);
+    const claims = decodePart(assertion.split(".")[1]);
+    expect(claims.scope).toBe("https://www.googleapis.com/auth/identitytoolkit");
+    // 서명은 그대로 RS256 으로 검증된다.
+    const [headerPart, claimsPart, signaturePart] = assertion.split(".");
+    expect(
+      verifySignature("RSA-SHA256", Buffer.from(`${headerPart}.${claimsPart}`), publicKey, Buffer.from(signaturePart, "base64url")),
+    ).toBe(true);
+  });
+
+  it("refuses a malformed scope and falls back to datastore (no scope injection)", () => {
+    expect(isValidGoogleScope("https://evil.example/auth/x")).toBe(false);
+    expect(isValidGoogleScope("https://www.googleapis.com/auth/datastore extra")).toBe(false);
+    const claims = decodePart(serviceAccountAssertion(ACCOUNT, 1_700_000_000, "https://evil.example/auth/x").split(".")[1]);
+    expect(claims.scope).toBe("https://www.googleapis.com/auth/datastore");
+  });
 });
 
 describe("OAuth2 access token cache", () => {
@@ -194,5 +214,26 @@ describe("OAuth2 access token cache", () => {
   it("rejects a response without an access token", async () => {
     const { fetchImpl } = fakeFetch(() => new Response(JSON.stringify({ expires_in: 3600 }), { status: 200 }));
     await expect(getAccessToken(ACCOUNT, { fetchImpl, now: 1 })).rejects.toThrowError(/access_token/);
+  });
+
+  it("keeps a separate cache entry per scope (datastore vs identitytoolkit)", async () => {
+    const { fetchImpl, calls } = fakeFetch(tokenResponse);
+    const now = 1_700_000_000_000;
+
+    await getAccessToken(ACCOUNT, { fetchImpl, now });
+    const idp = await getAccessToken(ACCOUNT, { fetchImpl, now, scope: IDENTITY_TOOLKIT_SCOPE });
+    expect(idp.cached).toBe(false);
+    expect(calls).toHaveLength(2);
+
+    const idpAgain = await getAccessToken(ACCOUNT, { fetchImpl, now: now + 1000, scope: IDENTITY_TOOLKIT_SCOPE });
+    expect(idpAgain.cached).toBe(true);
+    expect(calls).toHaveLength(2);
+
+    const scopeOf = (index: number) => {
+      const assertion = new URLSearchParams(String(calls[index].init.body)).get("assertion") ?? "";
+      return decodePart(assertion.split(".")[1]).scope;
+    };
+    expect(scopeOf(0)).toBe("https://www.googleapis.com/auth/datastore");
+    expect(scopeOf(1)).toBe(IDENTITY_TOOLKIT_SCOPE);
   });
 });

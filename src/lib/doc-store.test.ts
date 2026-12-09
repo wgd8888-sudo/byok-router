@@ -73,8 +73,12 @@ function fakeFirestore() {
       await pause();
       const body = JSON.parse(String(init.body)) as { writes: Array<Record<string, unknown>> };
       const write = body.writes[0];
-      const update = write.update as { name: string; fields: Record<string, FsValue> };
-      const id = update.name.split("/").pop() ?? "";
+      const update = write.update as { name: string; fields: Record<string, FsValue> } | undefined;
+      const transformOnly = write.transform as
+        | { document: string; fieldTransforms: Array<Record<string, unknown>> }
+        | undefined;
+      const name = update?.name ?? transformOnly?.document ?? "";
+      const id = name.split("/").pop() ?? "";
       const existing = docs.get(id);
       const precondition = (write.currentDocument ?? {}) as { exists?: boolean; updateTime?: string };
       const conflict = () => {
@@ -87,15 +91,27 @@ function fakeFirestore() {
         return conflict();
       }
       // 실제 서버처럼 "선행조건 확인 → 적용" 을 한 구간에서 끝낸다(중간에 기다리지 않는다).
-      const fields: Record<string, FsValue> = { ...update.fields };
-      for (const transform of (write.updateTransforms ?? []) as Array<{
+      // update 는 문서를 통째로 바꾸고(updateMask 가 있으면 그 필드만), 변환은 updateMask 와 함께
+      // 오거나 변환 단독 쓰기일 때만 적용된다 — 실제 Firestore REST 의 동작을 그대로 흉내 낸다.
+      const fields: Record<string, FsValue> = update ? { ...update.fields } : { ...(existing?.fields ?? {}) };
+      const transforms = (write.updateTransforms ?? transformOnly?.fieldTransforms ?? []) as Array<{
         fieldPath: string;
         increment: { integerValue?: string; doubleValue?: number };
-      }>) {
-        const stored = existing?.fields?.[transform.fieldPath];
-        const base = stored && "integerValue" in stored ? Number(stored.integerValue) : 0;
-        const delta = transform.increment.integerValue !== undefined ? Number(transform.increment.integerValue) : 0;
-        fields[transform.fieldPath] = { integerValue: String(base + delta) };
+      }>;
+      const transformsApply = transformOnly !== undefined || (write.updateTransforms !== undefined && write.updateMask !== undefined);
+      if (transformsApply) {
+        for (const transform of transforms) {
+          const stored = existing?.fields?.[transform.fieldPath];
+          const base = stored && "integerValue" in stored ? Number(stored.integerValue) : 0;
+          const delta = transform.increment.integerValue !== undefined ? Number(transform.increment.integerValue) : 0;
+          fields[transform.fieldPath] = { integerValue: String(base + delta) };
+        }
+      }
+      if (existing && write.updateMask) {
+        // 마스크 밖 필드는 손대지 않는다.
+        for (const [key, value] of Object.entries(existing.fields)) {
+          if (!(key in fields)) fields[key] = value;
+        }
       }
       version += 1;
       const updateTime = `2026-12-01T00:00:${String(version).padStart(2, "0")}.000000Z`;
@@ -146,7 +162,26 @@ describe("FirestoreDocStore.atomicIncrement", () => {
     expect(write.currentDocument).toEqual({ exists: false });
     expect(write.update.fields.calls).toBeUndefined();
     expect(write.updateTransforms).toEqual([{ fieldPath: "calls", increment: { integerValue: "1" } }]);
+    // updateMask 가 없으면 실제 Firestore 는 변환을 조용히 무시한다 — 반드시 함께 보낸다.
+    expect((write as { updateMask?: { fieldPaths?: string[] } }).updateMask).toEqual({ fieldPaths: ["inviteId"] });
     expect(write.update.name).toBe("projects/demo/databases/(default)/documents/shareUsage/inv_1");
+  });
+
+  it("더할 값만 있으면 변환 단독 쓰기로 보낸다(빈 update 로 문서를 지우지 않는다)", async () => {
+    const server = fakeFirestore();
+    const store = firestoreStore(server);
+    await store.atomicIncrement("usage", "doc_1", () => ({ commit: true, increment: { calls: 1 } }));
+    await store.atomicIncrement("usage", "doc_1", () => ({ commit: true, increment: { calls: 2 } }));
+
+    const write = server.commits[1] as {
+      update?: unknown;
+      updateMask?: unknown;
+      transform?: { document: string; fieldTransforms: Array<{ fieldPath: string }> };
+    };
+    expect(write.update).toBeUndefined();
+    expect(write.updateMask).toBeUndefined();
+    expect(write.transform?.fieldTransforms).toEqual([{ fieldPath: "calls", increment: { integerValue: "2" } }]);
+    expect(server.docs.get("doc_1")?.fields.calls).toEqual({ integerValue: "3" });
   });
 
   it("이미 있는 문서는 updateTime 잠금으로 덮어쓰기를 막는다", async () => {

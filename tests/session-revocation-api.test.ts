@@ -215,11 +215,59 @@ describe("로그아웃 경로 정리", () => {
       auth: { protectedEndpoints: string[] };
       features: Record<string, string>;
     };
-    expect(data.version).toBe("0.2.8");
+    expect(data.version).toBe("0.2.9");
     expect(data.auth.protectedEndpoints).toContain("/api/auth/logout-all");
     expect(data.features.sessions).toContain("revokedBefore");
     // v0.2.8: Firebase IDP(refresh token) best-effort 폐기까지 광고한다.
     expect(data.features.sessions).toContain("validSince");
     expect(data.features.sessions).toContain("idpRevoked");
+    // v0.2.9: IDP 결과를 같은 문서에 남기고 lastLogoutAll 로 보여 준다.
+    expect(data.features.sessions).toContain("lastLogoutAll");
+    expect(data.features.sessions).toContain("idpVersion");
+  });
+});
+
+describe("GET /api/auth/session — 최근 전체 로그아웃", () => {
+  interface LastLogoutJson {
+    revokedAt: string | null;
+    revokedBefore: number;
+    version: number;
+    idpRecorded: boolean;
+    idpRevoked: boolean;
+    idpReason: string | null;
+    idpCode: string | null;
+    idpStatus: number | null;
+  }
+
+  async function sessionOf(cookie?: string): Promise<{ lastLogoutAll?: LastLogoutJson | null; authenticated?: boolean }> {
+    const response = await sessionGet(get(SESSION, cookie));
+    return (await response.json()) as { lastLogoutAll?: LastLogoutJson | null; authenticated?: boolean };
+  }
+
+  it("폐기 기록이 없으면 null 이다", async () => {
+    expect((await sessionOf(userCookie("alice"))).lastLogoutAll).toBeNull();
+  });
+
+  it("전체 로그아웃 뒤 새 세션에서 시각·IDP 결과를 함께 보여 준다", async () => {
+    const revoke = await logoutAll(userCookie("alice"));
+    const session = await sessionOf(userCookie("alice", Date.now() + 1_000));
+
+    expect(session.authenticated).toBe(true);
+    expect(session.lastLogoutAll).toMatchObject({
+      revokedBefore: revoke.data.revokedBefore,
+      version: 1,
+      idpRecorded: true,
+      idpRevoked: false,
+      idpReason: "not_configured",
+    });
+    // revokedAt 은 ms 까지, revokedBeforeIso 는 초 단위 — 초까지 같은 시각이다.
+    expect(session.lastLogoutAll?.revokedAt?.slice(0, 19)).toBe(revoke.data.revokedBeforeIso?.slice(0, 19));
+    // 요약에는 uid 원문이 들어가지 않는다.
+    expect(JSON.stringify(session.lastLogoutAll)).not.toContain("alice");
+  });
+
+  it("관리자·비로그인 응답에서는 null 이다(회원 본인 기록만)", async () => {
+    expect((await sessionOf(adminCookie())).lastLogoutAll ?? null).toBeNull();
+    expect((await sessionOf()).lastLogoutAll ?? null).toBeNull();
   });
 });

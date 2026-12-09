@@ -329,20 +329,33 @@ export class FirestoreDocStore implements DocStore {
       // 증가 필드는 본문에서 빼고 변환(increment)으로만 건드린다 — 동시 호출이 서로를 덮지 않는다.
       const fields: Record<string, unknown> = { ...(snapshot?.data ?? {}), ...(decision.set ?? {}) };
       for (const [field] of increments) delete fields[field];
+      const fieldNames = Object.keys(fields);
+      const precondition = snapshot
+        ? snapshot.updateTime
+          ? { updateTime: snapshot.updateTime }
+          : { exists: true }
+        : { exists: false };
 
-      const write: Record<string, unknown> = {
-        update: { name: this.documentName(collection, id), fields: encodeDocument(fields) },
-        currentDocument: snapshot
-          ? snapshot.updateTime
-            ? { updateTime: snapshot.updateTime }
-            : { exists: true }
-          : { exists: false },
-      };
-      if (increments.length > 0) {
-        write.updateTransforms = increments.map(([fieldPath, value]) => ({
-          fieldPath,
-          increment: Number.isInteger(value) ? { integerValue: String(value) } : { doubleValue: value },
-        }));
+      const write: Record<string, unknown> = {};
+      const transforms = increments.map(([fieldPath, value]) => ({
+        fieldPath,
+        increment: Number.isInteger(value) ? { integerValue: String(value) } : { doubleValue: value },
+      }));
+
+      if (fieldNames.length > 0 || increments.length === 0) {
+        write.update = { name: this.documentName(collection, id), fields: encodeDocument(fields) };
+        write.currentDocument = precondition;
+        if (increments.length > 0) {
+          // 중요: Firestore REST 는 `update` 와 함께 `updateMask` 가 있을 때만 `updateTransforms` 를 적용한다.
+          // 없으면 update 가 문서를 통째로 덮어쓰고 변환은 **조용히 무시된다**(카운터가 늘지 않는다).
+          // 그래서 갱신할 필드(증가 필드 제외)를 마스크로 명시해, 다른 필드는 그대로 두고 증감만 반영한다.
+          write.updateMask = { fieldPaths: fieldNames };
+          write.updateTransforms = transforms;
+        }
+      } else {
+        // 더할 값만 있는 경우(설정 필드 없음): 변환 단독 쓰기로 보낸다(빈 update 로 문서를 지우지 않는다).
+        write.transform = { document: this.documentName(collection, id), fieldTransforms: transforms };
+        write.currentDocument = precondition;
       }
 
       const result = await this.commitWrite(write);

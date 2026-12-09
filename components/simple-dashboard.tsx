@@ -20,6 +20,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { FormEvent } from "react";
 import { firebaseSignOutClient } from "@/src/lib/firebase-client";
+import { lastLogoutStatusText, type LastLogoutAllLike } from "@/src/lib/last-logout";
 import { logoutAllMessage, type LogoutAllResultLike } from "@/src/lib/logout-all-message";
 import { CATEGORY_META, CATEGORY_ORDER, PROVIDER_LIST, getProvider } from "@/src/lib/providers";
 import { resolveShareSlotIds, summarizeShareScope, toggleSelected, type ShareScopeMode } from "@/src/lib/share-scope";
@@ -30,6 +31,8 @@ interface SessionPayload {
   authenticated: boolean;
   revoked?: boolean;
   revocable?: boolean;
+  /** 최근 전체 로그아웃(회원만). 폐기 기록이 없으면 null. */
+  lastLogoutAll?: LastLogoutAllLike | null;
   principal: { kind: string; ownerId: string; uid: string | null; email: string | null } | null;
   locked: boolean;
   demoMode: boolean;
@@ -329,6 +332,7 @@ export function SimpleDashboard() {
 
   const displayName =
     session.principal?.kind === "user" ? session.principal.email ?? "내 계정" : "관리자 콘솔";
+  const lastLogoutText = lastLogoutStatusText(session.lastLogoutAll);
 
   return (
     <div className="mx-auto max-w-5xl px-5 pb-16 pt-8">
@@ -373,6 +377,14 @@ export function SimpleDashboard() {
           </button>
         </div>
       </div>
+
+      {/* 최근 전체 로그아웃 기록 — 서버에 실제로 남은 결과만 보여 준다. */}
+      {session.principal?.kind === "user" && lastLogoutText ? (
+        <p className="mb-5 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-xl border border-line bg-panel-2/60 px-3 py-2 text-[11px] text-muted">
+          <MonitorX className="h-3.5 w-3.5 shrink-0" />
+          <span>{lastLogoutText}</span>
+        </p>
+      ) : null}
 
       {confirmAllDevices && session.revocable ? (
         <section className="mb-5 rounded-2xl border border-warn/40 bg-warn-soft px-4 py-3">

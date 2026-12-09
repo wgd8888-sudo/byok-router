@@ -4,7 +4,7 @@ import { POST as logoutAllPost } from "@/app/api/auth/logout-all/route";
 import { GET as auditGet } from "@/app/api/v1/audit/route";
 import { GET as sessionGet } from "@/app/api/auth/session/route";
 import { SESSION_COOKIE, issueSession } from "@/src/lib/auth";
-import { getDocStore, resetDocStoreForTests } from "@/src/lib/doc-store";
+import { getDocStore, MemoryDocStore, resetDocStoreForTests } from "@/src/lib/doc-store";
 import { resetAccessTokenCacheForTests } from "@/src/lib/firebase-auth";
 import { IDENTITY_TOOLKIT_HOST } from "@/src/lib/firebase-idp-revocation";
 import { resetRepositoryForTests } from "@/src/lib/repository";
@@ -54,6 +54,7 @@ interface LogoutAllJson {
   idpReason?: string;
   idpStatus?: number;
   idpCode?: string;
+  idpRecorded?: boolean;
   note?: string;
   error?: { code: string; message: string };
 }
@@ -218,5 +219,134 @@ describe("POST /api/auth/logout-all — Firebase IDP best-effort", () => {
     expect(response.status).toBe(401);
     expect(data.idpRevoked).toBe(false);
     expect(data.error?.code).toBe("auth_required");
+  });
+});
+
+describe("POST /api/auth/logout-all — IDP 결과 저장(v0.2.9)", () => {
+  interface SessionJson {
+    authenticated?: boolean;
+    revoked?: boolean;
+    lastLogoutAll?: {
+      revokedAt: string | null;
+      revokedBefore: number;
+      version: number;
+      idpRecorded: boolean;
+      idpRevoked: boolean;
+      idpReason: string | null;
+      idpCode: string | null;
+      idpStatus: number | null;
+    } | null;
+  }
+
+  async function sessionOf(cookie: string): Promise<SessionJson> {
+    const response = await sessionGet(new Request(SESSION, { headers: { cookie } }));
+    return (await response.json()) as SessionJson;
+  }
+
+  /** 폐기 직후에도 살아 있는 새 세션(폐기와 같은 초 경계를 피하려고 1초 뒤 발급으로 둔다). */
+  function freshCookie(uid: string): string {
+    return userCookie(uid, Date.now() + 1_000);
+  }
+
+  it("자격증명이 없어도 not_configured 결과를 같은 문서에 남기고 idpRecorded:true 로 알린다", async () => {
+    const { response, data } = await logoutAll(userCookie("alice"));
+    expect(response.status).toBe(200);
+    expect((data as { idpRecorded?: boolean }).idpRecorded).toBe(true);
+
+    const doc = await getDocStore().get(SESSION_META_COLLECTION, "alice");
+    expect(doc).toMatchObject({
+      revokedBefore: data.revokedBefore,
+      version: 1,
+      idpRevoked: false,
+      idpReason: "not_configured",
+      idpVersion: 1,
+    });
+    expect(typeof doc?.idpRevokedAt).toBe("string");
+    // 문서에는 uid·이메일 원문이 없다.
+    expect(JSON.stringify(doc)).not.toContain("alice");
+    expect(JSON.stringify(doc)).not.toContain("@example.com");
+
+    // 다시 로그인한 세션에서 조회할 수 있다.
+    const session = await sessionOf(freshCookie("alice"));
+    expect(session.authenticated).toBe(true);
+    expect(session.lastLogoutAll).toMatchObject({
+      revokedBefore: data.revokedBefore,
+      version: 1,
+      idpRecorded: true,
+      idpRevoked: false,
+      idpReason: "not_configured",
+    });
+    expect(session.lastLogoutAll?.revokedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+  });
+
+  it("IDP 성공 결과(idpRevoked/idpStatus)도 문서와 lastLogoutAll 에 남는다", async () => {
+    process.env.FIREBASE_PROJECT_ID = "byok-router";
+    process.env.FIREBASE_SERVICE_ACCOUNT_JSON = SERVICE_ACCOUNT;
+    stubGoogleFetch(() => new Response(JSON.stringify({ kind: "identitytoolkit#SetAccountInfoResponse" }), { status: 200 }));
+
+    const { data } = await logoutAll(userCookie("alice"));
+    expect(data).toMatchObject({ idpRevoked: true, idpReason: "revoked", idpStatus: 200 });
+
+    const doc = await getDocStore().get(SESSION_META_COLLECTION, "alice");
+    expect(doc).toMatchObject({ idpRevoked: true, idpReason: "revoked", idpStatus: 200, idpVersion: 1 });
+
+    const session = await sessionOf(freshCookie("alice"));
+    expect(session.lastLogoutAll).toMatchObject({ idpRecorded: true, idpRevoked: true, idpReason: "revoked", idpStatus: 200 });
+  });
+
+  it("IDP 실패(idp_error) 뒤 다시 로그인해 다시 전체 로그아웃하면 정상 재시도된다", async () => {
+    process.env.FIREBASE_PROJECT_ID = "byok-router";
+    process.env.FIREBASE_SERVICE_ACCOUNT_JSON = SERVICE_ACCOUNT;
+    stubGoogleFetch(() => new Response(JSON.stringify({ error: { message: "PERMISSION_DENIED" } }), { status: 403 }));
+
+    const first = await logoutAll(userCookie("bob"));
+    expect(first.data).toMatchObject({ sessionsRevoked: true, idpRevoked: false, idpReason: "idp_error", idpCode: "PERMISSION_DENIED" });
+    expect(await getDocStore().get(SESSION_META_COLLECTION, "bob")).toMatchObject({
+      idpRevoked: false,
+      idpReason: "idp_error",
+      idpCode: "PERMISSION_DENIED",
+      idpVersion: 1,
+    });
+
+    const afterFirst = await sessionOf(freshCookie("bob"));
+    expect(afterFirst.lastLogoutAll).toMatchObject({ version: 1, idpRecorded: true, idpRevoked: false, idpReason: "idp_error" });
+    expect(afterFirst.authenticated).toBe(true);
+
+    // 자격증명·권한이 회복된 뒤 다시 시도하면 이번 폐기(version 2)의 결과로 덮인다.
+    stubGoogleFetch(() => new Response(JSON.stringify({ kind: "identitytoolkit#SetAccountInfoResponse" }), { status: 200 }));
+    const second = await logoutAll(freshCookie("bob"));
+    expect(second.response.status).toBe(200);
+    expect(second.data).toMatchObject({ sessionsRevoked: true, idpRevoked: true, idpReason: "revoked", idpStatus: 200 });
+
+    // 같은 초 안의 재시도는 폐기 기준·횟수를 올리지 않지만(초 단위 경계), IDP 결과는 최신 시도로 덮인다.
+    const doc = await getDocStore().get(SESSION_META_COLLECTION, "bob");
+    expect(doc).toMatchObject({ idpRevoked: true, idpReason: "revoked", idpStatus: 200, idpVersion: 1 });
+    expect(doc?.revokedBefore).toBe(second.data.revokedBefore);
+
+    const afterSecond = await sessionOf(userCookie("bob", Date.now() + 2_000));
+    expect(afterSecond.lastLogoutAll).toMatchObject({ idpRecorded: true, idpRevoked: true, idpReason: "revoked" });
+  });
+
+  it("결과 기록 쓰기가 실패해도 로그아웃은 200 이고 폐기는 그대로 유효하다", async () => {
+    class RecordWriteFails extends MemoryDocStore {
+      calls = 0;
+      override async atomicIncrement(
+        ...args: Parameters<MemoryDocStore["atomicIncrement"]>
+      ): ReturnType<MemoryDocStore["atomicIncrement"]> {
+        this.calls += 1;
+        if (this.calls >= 2) throw new Error("store down");
+        return super.atomicIncrement(...args);
+      }
+    }
+    const flaky = new RecordWriteFails();
+    (globalThis as unknown as { ___byokDocStore?: unknown }).___byokDocStore = flaky;
+
+    const { response, data } = await logoutAll(userCookie("carol"));
+    expect(response.status).toBe(200);
+    expect(data).toMatchObject({ sessionsRevoked: true, idpRecorded: false });
+
+    const doc = await flaky.get(SESSION_META_COLLECTION, "carol");
+    expect(doc).toMatchObject({ version: 1, idpRevoked: null });
+    expect(doc?.revokedBefore).toBe(data.revokedBefore);
   });
 });

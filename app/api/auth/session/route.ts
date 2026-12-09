@@ -1,6 +1,7 @@
 import { SESSION_COOKIE, authConfig } from "@/src/lib/auth";
 import { firebaseWebConfig } from "@/src/lib/firebase-id-token";
 import { jsonOk } from "@/src/lib/http";
+import { loadSessionRevocation, summarizeLastLogoutAll } from "@/src/lib/session-revocation";
 import { authorizeRequest, USER_SESSION_TTL_SECONDS } from "@/src/lib/session-user";
 
 export const dynamic = "force-dynamic";
@@ -12,12 +13,16 @@ export const dynamic = "force-dynamic";
  * - `kind: "user"` Firebase 회원 세션(uid·이메일)
  * - `kind: null` 비로그인 (폐기된 세션도 여기로 온다 — `revoked: true`)
  * `firebase` 는 브라우저가 로그인 UI 를 그릴 수 있도록 공개 설정만 담는다(비밀값 아님).
+ * `lastLogoutAll` 은 회원 계정의 **최근 전체 로그아웃**(폐기 시각·IDP 결과)이다 — 폐기 기록이 없으면 null.
+ * uid·이메일은 들어가지 않는다(본인 세션으로만 조회되는 값).
  */
 export async function GET(request: Request): Promise<Response> {
   const config = authConfig();
   const outcome = await authorizeRequest(request);
   const principal = outcome.principal;
   const firebase = firebaseWebConfig();
+  // authorizeRequest 가 이미 폐기 상태를 읽었다(15초 캐시) — 여기서 다시 읽어도 저장소를 또 때리지 않는다.
+  const revocation = principal?.kind === "user" ? await loadSessionRevocation(principal.uid) : null;
 
   return jsonOk({
     kind: principal?.kind ?? null,
@@ -43,6 +48,8 @@ export async function GET(request: Request): Promise<Response> {
     userSessionTtlSeconds: USER_SESSION_TTL_SECONDS,
     /** 서버 측 폐기("모든 기기에서 로그아웃")가 가능한 세션 종류. 관리자 세션은 무상태라 이 브라우저만 지운다. */
     revocable: principal?.kind === "user",
+    /** 최근 전체 로그아웃 기록(회원만). 각 항목은 session-revocation.ts 의 요약 형태. */
+    lastLogoutAll: revocation ? summarizeLastLogoutAll(revocation) : null,
     ttlSeconds: config.ttlSeconds,
     secretSource: config.sessionSecretSource,
     recommendSessionSecret: config.sessionSecretSource === "admin_password",

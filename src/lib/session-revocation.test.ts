@@ -5,9 +5,12 @@ import {
   SESSION_META_COLLECTION,
   isSessionRevoked,
   loadSessionRevocation,
+  parseIdpRevocation,
   parseSessionRevocation,
+  recordIdpRevocation,
   resetSessionRevocationCacheForTests,
   revokeAllSessions,
+  summarizeLastLogoutAll,
 } from "./session-revocation";
 
 class CountingStore extends MemoryDocStore {
@@ -195,5 +198,181 @@ describe("모든 세션 폐기", () => {
 
     const two = new MemoryDocStore();
     expect((await loadSessionRevocation("uid-a", { store: two, now: T0 })).revokedBefore).toBe(0);
+  });
+});
+
+describe("IDP 폐기 결과 파싱", () => {
+  it("문서의 idp* 필드를 기록으로 읽는다", () => {
+    const record = parseIdpRevocation({
+      idpRevoked: true,
+      idpReason: "revoked",
+      idpRevokedAt: "2026-12-09T01:30:00.000Z",
+      idpCode: "PERMISSION_DENIED",
+      idpStatus: 403,
+      idpVersion: 2,
+    });
+    expect(record).toEqual({
+      at: Date.UTC(2026, 11, 9, 1, 30, 0),
+      revoked: true,
+      reason: "revoked",
+      code: "PERMISSION_DENIED",
+      status: 403,
+      version: 2,
+    });
+  });
+
+  it("이상한 값은 '기록 없음'으로 낮춰 읽고 제어문자는 지운다", () => {
+    expect(parseIdpRevocation(null)).toMatchObject({ revoked: null, reason: null, at: null, version: null });
+    expect(parseIdpRevocation({ idpRevoked: "yes", idpVersion: -1, idpStatus: "403" })).toMatchObject({
+      revoked: null,
+      version: null,
+      status: null,
+    });
+    expect(parseIdpRevocation({ idpReason: "  idp\u0000revoked\n  " }).reason).toBe("idprevoked");
+  });
+});
+
+describe("마지막 전체 로그아웃 요약", () => {
+  it("폐기 기록이 없으면 null", () => {
+    expect(summarizeLastLogoutAll(parseSessionRevocation(null))).toBeNull();
+    expect(summarizeLastLogoutAll(parseSessionRevocation({ idpRevoked: true }))).toBeNull();
+  });
+
+  it("현재 폐기의 IDP 결과만 현재 것으로 보여 준다(옛 버전 결과는 무시)", () => {
+    const current = summarizeLastLogoutAll(
+      parseSessionRevocation({
+        revokedBefore: 1_796_824_350,
+        revokedAt: "2026-12-09T10:12:30.000Z",
+        version: 2,
+        idpRevoked: true,
+        idpReason: "revoked",
+        idpStatus: 200,
+        idpVersion: 2,
+      }),
+    );
+    expect(current).toMatchObject({
+      revokedAt: "2026-12-09T10:12:30.000Z",
+      version: 2,
+      idpRecorded: true,
+      idpRevoked: true,
+      idpReason: "revoked",
+      idpStatus: 200,
+    });
+
+    const stale = summarizeLastLogoutAll(
+      parseSessionRevocation({
+        revokedBefore: 1_796_824_350,
+        version: 3,
+        idpRevoked: true,
+        idpReason: "revoked",
+        idpVersion: 2,
+      }),
+    );
+    expect(stale).toMatchObject({ version: 3, idpRecorded: false, idpRevoked: false, idpReason: null });
+  });
+
+  it("revokedAt 이 없으면 폐기 기준(초)으로 시각을 채운다", () => {
+    const summary = summarizeLastLogoutAll(
+      parseSessionRevocation({ revokedBefore: 1_796_824_350, version: 1, idpRevoked: false, idpReason: "not_configured", idpVersion: 1 }),
+    );
+    expect(summary?.revokedAt).toBe(new Date(1_796_824_350 * 1000).toISOString());
+    expect(summary).toMatchObject({ idpRecorded: true, idpRevoked: false, idpReason: "not_configured" });
+  });
+});
+
+describe("IDP 결과 기록", () => {
+  it("같은 문서에 결과를 덧쓰고, 폐기 기준·이메일·uid 는 건드리지 않는다", async () => {
+    const store = new MemoryDocStore();
+    const revoked = await revokeAllSessions("uid-a", { store, now: T0 });
+
+    const result = await recordIdpRevocation(
+      "uid-a",
+      { revoked: true, reason: "revoked", status: 200 },
+      { store, now: T0 + 2_000, version: revoked.version },
+    );
+    expect(result).toEqual({ ok: true, skipped: null });
+
+    const doc = await store.get(SESSION_META_COLLECTION, "uid-a");
+    expect(doc).toMatchObject({
+      revokedBefore: revoked.revokedBefore,
+      version: 1,
+      idpRevoked: true,
+      idpReason: "revoked",
+      idpStatus: 200,
+      idpVersion: 1,
+      idpRevokedAt: new Date(T0 + 2_000).toISOString(),
+    });
+    // 기록에는 uid 원문·이메일·토큰이 들어가지 않는다.
+    expect(JSON.stringify(doc)).not.toContain("uid-a");
+    expect(JSON.stringify(doc)).not.toContain("@example.com");
+    expect(Object.keys(doc ?? {})).not.toContain("email");
+  });
+
+  it("읽기 캐시도 즉시 새 결과로 바뀌어 다음 조회가 15초 기다리지 않는다", async () => {
+    const store = new CountingStore();
+    await revokeAllSessions("uid-a", { store, now: T0 });
+    // 세션 조회로 캐시를 데운다(IDP 결과 없음).
+    expect((await loadSessionRevocation("uid-a", { store, now: T0 + 1_000 })).idp.revoked).toBeNull();
+    const readsBefore = store.reads;
+
+    await recordIdpRevocation("uid-a", { revoked: false, reason: "not_configured" }, { store, now: T0 + 2_000, version: 1 });
+
+    const after = await loadSessionRevocation("uid-a", { store, now: T0 + 3_000 });
+    expect(after.idp).toMatchObject({ revoked: false, reason: "not_configured", version: 1 });
+    expect(store.reads).toBe(readsBefore);
+  });
+
+  it("그 사이 더 새 폐기가 생겼으면 옛 시도의 결과로 덮지 않는다", async () => {
+    const store = new MemoryDocStore();
+    const first = await revokeAllSessions("uid-a", { store, now: T0 });
+    const second = await revokeAllSessions("uid-a", { store, now: T0 + 60_000 });
+    expect(second.version).toBe(first.version + 1);
+
+    const result = await recordIdpRevocation(
+      "uid-a",
+      { revoked: true, reason: "revoked", status: 200 },
+      { store, now: T0 + 61_000, version: first.version },
+    );
+    expect(result).toEqual({ ok: true, skipped: "newer_revocation" });
+    expect(await store.get(SESSION_META_COLLECTION, "uid-a")).toMatchObject({ idpRevoked: null });
+  });
+
+  it("폐기 기록이 없는 사용자에게는 결과만 따로 만들지 않는다", async () => {
+    const store = new MemoryDocStore();
+    const result = await recordIdpRevocation("uid-ghost", { revoked: false, reason: "not_configured" }, { store, now: T0 });
+    expect(result).toEqual({ ok: true, skipped: "no_revocation" });
+    expect(await store.get(SESSION_META_COLLECTION, "uid-ghost")).toBeNull();
+  });
+
+  it("저장소 쓰기가 실패해도 던지지 않고 ok:false 로 알린다", async () => {
+    const result = await recordIdpRevocation(
+      "uid-a",
+      { revoked: false, reason: "idp_error", code: "http_503" },
+      { store: brokenReadStore(), now: T0, version: 1 },
+    );
+    expect(result).toEqual({ ok: false, skipped: null });
+  });
+
+  it("이상한 uid 는 저장소를 건드리지 않고 거절한다", async () => {
+    const store = new CountingStore();
+    expect(await recordIdpRevocation("../etc/passwd", { revoked: true, reason: "revoked" }, { store })).toEqual({
+      ok: false,
+      skipped: null,
+    });
+    expect(store.writes).toBe(0);
+  });
+
+  it("새 전체 로그아웃은 옛 IDP 결과를 지워 지금 결과처럼 보이지 않게 한다", async () => {
+    const store = new MemoryDocStore();
+    const first = await revokeAllSessions("uid-a", { store, now: T0 });
+    await recordIdpRevocation("uid-a", { revoked: true, reason: "revoked", status: 200 }, { store, now: T0 + 1_000, version: first.version });
+    expect(summarizeLastLogoutAll(await loadSessionRevocation("uid-a", { store, now: T0 + 2_000 }))?.idpRevoked).toBe(true);
+
+    const second = await revokeAllSessions("uid-a", { store, now: T0 + 60_000 });
+    const doc = await store.get(SESSION_META_COLLECTION, "uid-a");
+    expect(doc).toMatchObject({ idpRevoked: null, idpReason: null, idpVersion: null, version: second.version });
+
+    const summary = summarizeLastLogoutAll(await loadSessionRevocation("uid-a", { store, now: T0 + 61_000, skipCache: true }));
+    expect(summary).toMatchObject({ version: 2, idpRecorded: false, idpRevoked: false, idpReason: null });
   });
 });

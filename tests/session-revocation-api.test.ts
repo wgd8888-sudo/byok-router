@@ -215,7 +215,7 @@ describe("로그아웃 경로 정리", () => {
       auth: { protectedEndpoints: string[] };
       features: Record<string, string>;
     };
-    expect(data.version).toBe("0.2.9");
+    expect(data.version).toBe("0.2.10");
     expect(data.auth.protectedEndpoints).toContain("/api/auth/logout-all");
     expect(data.features.sessions).toContain("revokedBefore");
     // v0.2.8: Firebase IDP(refresh token) best-effort 폐기까지 광고한다.
@@ -224,6 +224,10 @@ describe("로그아웃 경로 정리", () => {
     // v0.2.9: IDP 결과를 같은 문서에 남기고 lastLogoutAll 로 보여 준다.
     expect(data.features.sessions).toContain("lastLogoutAll");
     expect(data.features.sessions).toContain("idpVersion");
+    // v0.2.10: 서명이 유효한 폐기 쿠키로도 lastLogoutAll 을 준다.
+    expect(data.features.sessions).toContain("revoked cookie");
+    // v0.2.10: 카운터 자기 점검 경로를 광고한다(수동·제한적 실행).
+    expect(data.features.counters).toContain("/api/health/counters?run=1");
   });
 });
 
@@ -269,5 +273,70 @@ describe("GET /api/auth/session — 최근 전체 로그아웃", () => {
   it("관리자·비로그인 응답에서는 null 이다(회원 본인 기록만)", async () => {
     expect((await sessionOf(adminCookie())).lastLogoutAll ?? null).toBeNull();
     expect((await sessionOf()).lastLogoutAll ?? null).toBeNull();
+  });
+});
+
+describe("GET /api/auth/session — 폐기된 세션 화면의 마지막 로그아웃(v0.2.10)", () => {
+  interface RevokedSessionJson {
+    authenticated?: boolean;
+    revoked?: boolean;
+    principal?: unknown;
+    lastLogoutAll?: {
+      revokedAt: string | null;
+      revokedBefore: number;
+      version: number;
+      idpRecorded: boolean;
+      idpRevoked: boolean;
+      idpReason: string | null;
+    } | null;
+  }
+
+  async function sessionOf(cookie?: string): Promise<RevokedSessionJson> {
+    const response = await sessionGet(get(SESSION, cookie));
+    return (await response.json()) as RevokedSessionJson;
+  }
+
+  it("서명이 유효한 폐기 쿠키면 revoked:true 와 함께 그 계정의 마지막 전체 로그아웃을 싣는다", async () => {
+    const cookie = userCookie("alice", Date.now() - 60_000);
+    const revoke = await logoutAll(cookie);
+    expect(revoke.response.status).toBe(200);
+
+    const session = await sessionOf(cookie);
+    expect(session.authenticated).toBe(false);
+    expect(session.revoked).toBe(true);
+    expect(session.principal).toBeNull();
+    expect(session.lastLogoutAll).toMatchObject({
+      revokedBefore: revoke.data.revokedBefore,
+      version: 1,
+      idpRecorded: true,
+      idpRevoked: false,
+      idpReason: "not_configured",
+    });
+    expect(typeof session.lastLogoutAll?.revokedAt).toBe("string");
+    // 요약에는 uid·이메일이 들어가지 않는다(폐기 화면이 그대로 받는 값).
+    const summary = JSON.stringify(session.lastLogoutAll);
+    expect(summary).not.toContain("alice");
+    expect(summary).not.toContain("@example.com");
+  });
+
+  it("서명이 깨긴 쿠키는 폐기 화면으로 보지 않고 요약도 주지 않는다", async () => {
+    const cookie = userCookie("alice", Date.now() - 60_000);
+    await logoutAll(cookie);
+    const lastDot = cookie.lastIndexOf(".");
+    const signature = cookie.slice(lastDot + 1);
+    const tampered = `${cookie.slice(0, lastDot + 1)}${signature.startsWith("A") ? "B" : "A"}${signature.slice(1)}`;
+
+    const session = await sessionOf(tampered);
+    expect(session.authenticated).toBe(false);
+    expect(session.revoked).toBe(false);
+    expect(session.lastLogoutAll ?? null).toBeNull();
+  });
+
+  it("폐기되지 않은 세션은 정상 로그인이고 요약은 null 이다", async () => {
+    // 서명은 유효하지만 폐기되지 않은 세션은 정상 로그인(authenticated:true)이고 기록이 없다.
+    const session = await sessionOf(userCookie("bob"));
+    expect(session.authenticated).toBe(true);
+    expect(session.revoked).toBe(false);
+    expect(session.lastLogoutAll ?? null).toBeNull();
   });
 });

@@ -305,6 +305,8 @@ export function SimpleDashboard() {
   }
 
   if (!session?.authenticated) {
+    // 서명이 유효한 폐기 쿠키로 들어온 경우 서버가 그 계정의 최근 전체 로그아웃 요약을 준다(v0.2.10).
+    const revokedLogoutText = lastLogoutStatusText(session?.lastLogoutAll);
     return (
       <div className="mx-auto max-w-md px-5 py-20 text-center">
         <div className="rounded-3xl border border-line bg-panel p-8">
@@ -319,6 +321,15 @@ export function SimpleDashboard() {
               ? "모든 기기에서 로그아웃되어 이 기기의 세션이 서버에서 폐기되었습니다. 계속하려면 다시 로그인하세요. 키와 한도는 그대로입니다."
               : "내 키와 한도는 계정별로 따로 보관됩니다. 이메일·Google 중 편한 방법으로 시작하세요."}
           </p>
+          {session?.revoked && revokedLogoutText ? (
+            <p
+              className="mt-3 flex flex-wrap items-center justify-center gap-x-2 gap-y-1 rounded-xl border border-line bg-panel-2/60 px-3 py-2 text-[11px] text-muted"
+              data-testid="revoked-last-logout"
+            >
+              <MonitorX className="h-3.5 w-3.5 shrink-0" />
+              <span>{revokedLogoutText}</span>
+            </p>
+          ) : null}
           <Link
             className="mt-5 inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-emerald-500 to-cyan-600 px-4 py-2.5 text-sm font-semibold text-white"
             href="/login"

@@ -43,6 +43,16 @@ export async function GET(): Promise<Response> {
             ? `Firestore 초기화 실패로 인메모리 폴백: ${firestoreLastError()}`
             : "인메모리 저장소(프로세스 재시작 시 초기화). Firestore 자격증명을 넣으면 자동 전환됩니다.",
     },
+    /** 카운터 자기 점검 — 이 경로는 쓰기를 동반하므로 매 요청 자동 실행하지 않는다(수동·제한적). */
+    counters: {
+      selfCheck: "/api/health/counters?run=1",
+      collection: "healthChecks",
+      maxWritesPerRun: 3,
+      minIntervalSeconds: 60,
+      hourlyCap: 20,
+      requires: "admin session (BYOK_ADMIN_PASSWORD) + ?run=1",
+      note: "테스트 문서 1건을 만들어 updateMask+increment 로 더하고, 다시 읽어 확인한 뒤 삭제합니다. 매 요청 점검이 아니므로 무료 쓰기 한도를 낭비하지 않습니다.",
+    },
     auth: {
       locked: auth.locked,
       mode: auth.locked ? "admin-session" : "open-demo",
@@ -88,7 +98,9 @@ export async function GET(): Promise<Response> {
       audit:
         "hash chain with per-tenant actor labels (hashed, no uid); /api/v1/audit?owner=me|t_… — admin: all or one tenant, member: own tenant only",
       sessions:
-        "stateless HMAC user sessions + server-side revocation (userSessionMeta/{uid}.revokedBefore, 15s read cache): POST /api/auth/logout-all invalidates every earlier token and best-effort revokes Firebase IDP refresh tokens (Identity Toolkit accounts:update validSince) — router revocation always wins, idpRevoked/idpReason report the IDP outcome; the outcome is stored on the same userSessionMeta doc (idpRevoked/idpReason/idpCode/idpVersion, no uid or token) and surfaced as lastLogoutAll in /api/auth/session and /dashboard; admin sessions are cookie-clear only",
+        "stateless HMAC user sessions + server-side revocation (userSessionMeta/{uid}.revokedBefore, 15s read cache): POST /api/auth/logout-all invalidates every earlier token and best-effort revokes Firebase IDP refresh tokens (Identity Toolkit accounts:update validSince) — router revocation always wins, idpRevoked/idpReason report the IDP outcome; the outcome is stored on the same userSessionMeta doc (idpRevoked/idpReason/idpCode/idpVersion, no uid or token) and surfaced as lastLogoutAll in /api/auth/session and /dashboard — also for a signature-valid revoked cookie (so the '세션 종료' screen shows when and whether the IDP was cut; no uid/email in the summary); admin sessions are cookie-clear only",
+      counters:
+        "GET /api/health/counters?run=1 (admin session, explicit, 60s/20-per-hour, 3 writes/run): creates one test doc, increments it (updateMask + increment), reads it back and deletes it — fails with 503 if the counter transform is silently ignored",
     },
     providers: PROVIDER_LIST.map((provider) => ({
       id: provider.id,

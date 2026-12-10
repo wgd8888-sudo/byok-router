@@ -169,6 +169,12 @@ export interface AuthorizeOutcome {
   reason: AuthorizeReason;
   /** `session_revoked` 일 때 서버에 저장된 폐기 기준(epoch 초). */
   revokedBefore?: number;
+  /**
+   * `session_revoked` 일 때 **서명이 유효한** 회원 쿠키의 uid.
+   * 폐기된 세션 화면에서 "마지막 전체 로그아웃" 요약을 읽기 위한 값이며, 이 응답(주체)에는 싣지 않는다.
+   * 서명이 깨졌거나 만료된 쿠키는 여기에 오지 않는다(= `unauthenticated`).
+   */
+  revokedUid?: string;
 }
 
 /**
@@ -195,7 +201,12 @@ export async function authorizeRequest(
   if (user.valid) {
     const revocation = await loadSessionRevocation(user.uid, options);
     if (isSessionRevoked(user.issuedAt, revocation.revokedBefore)) {
-      return { principal: null, reason: "session_revoked", revokedBefore: revocation.revokedBefore };
+      return {
+        principal: null,
+        reason: "session_revoked",
+        revokedBefore: revocation.revokedBefore,
+        revokedUid: user.uid,
+      };
     }
     return {
       principal: {

@@ -1,4 +1,5 @@
 import { appendAudit, auditActorLabel } from "@/src/lib/audit";
+import { persistAuditEntry } from "@/src/lib/audit-trail";
 import { clearedSessionCookie } from "@/src/lib/auth";
 import { revokeFirebaseIdpSessions, type IdpRevokeResult } from "@/src/lib/firebase-idp-revocation";
 import { jsonError, jsonOk } from "@/src/lib/http";
@@ -91,12 +92,14 @@ export async function POST(request: Request): Promise<Response> {
   // 결과도 같은 문서에 덧쓴다(추가 문서 없음) — 쓰기 실패는 흡수하고 200 을 유지한다.
   const recorded = await recordIdpRevocation(principal.uid, idp, { version: result.version });
 
-  appendAudit({
+  const auditEntry = appendAudit({
     event: "session.revoke_all",
     actor: auditActorLabel(principal.ownerId),
     status: 200,
     note: `모든 기기 로그아웃 · 기준 ${new Date(result.revokedBefore * 1000).toISOString()} · ${idpAuditNote(idp)}${recorded.ok ? "" : " · 결과 기록 실패"}`,
   });
+  // 폐기는 보안 증거를 남긴다 — 테넌트 문서에 최근 40건(best-effort, 실패해도 로그아웃은 200).
+  await persistAuditEntry(auditEntry);
 
   const response = jsonOk({
     ok: true,

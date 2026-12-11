@@ -1,4 +1,5 @@
 import { appendAudit, auditActorLabel } from "@/src/lib/audit";
+import { persistAuditEntry } from "@/src/lib/audit-trail";
 import { requirePrincipal } from "@/src/lib/session-user";
 import { jsonError, jsonOk } from "@/src/lib/http";
 import { getRuntime } from "@/src/lib/runtime";
@@ -29,13 +30,14 @@ export async function DELETE(request: Request, context: RouteContext): Promise<R
     consecutiveFailures: next.consecutiveFailures,
   });
 
-  appendAudit({
+  const auditEntry = appendAudit({
     event: "slot.cooldown.reset",
     actor: auditActorLabel(guard.principal.ownerId),
     slotId: id,
     providerId: current.providerId,
     note: "쿨다운 수동 해제",
   });
+  await persistAuditEntry(auditEntry);
 
   return jsonOk({ slot: updated ? toPublicSlot(updated) : null });
 }

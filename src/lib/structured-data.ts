@@ -52,6 +52,48 @@ export function softwareApplicationJsonLd(): SoftwareApplicationJsonLd {
   };
 }
 
+export interface MarketItemListJsonLd {
+  "@context": "https://schema.org";
+  "@type": "ItemList";
+  name: string;
+  url: string;
+  numberOfItems: number;
+  itemListOrder: "https://schema.org/ItemListOrderDescending";
+  itemListElement: Array<{
+    "@type": "ListItem";
+    position: number;
+    name: string;
+    description?: string;
+    url?: string;
+  }>;
+}
+
+/**
+ * `/market` 공개 목록의 `ItemList` 구조화 데이터.
+ *
+ * 서버가 목록을 HTML 에 실어 보내므로(v0.2.11) 크롤러도 항목을 읽을 수 있다.
+ * 확인할 수 없는 값(평점·가격)은 넣지 않고, 이름·설명·문서 주소만 적는다.
+ */
+export function marketListJsonLd(
+  listings: ReadonlyArray<{ id: string; name: string; description: string; docsUrl: string | null }>,
+): MarketItemListJsonLd {
+  return {
+    "@context": "https://schema.org",
+    "@type": "ItemList",
+    name: "BYOK Router 공식 API 마켓",
+    url: `${SITE_URL}/market`,
+    numberOfItems: listings.length,
+    itemListOrder: "https://schema.org/ItemListOrderDescending",
+    itemListElement: listings.map((listing, index) => ({
+      "@type": "ListItem" as const,
+      position: index + 1,
+      name: listing.name,
+      ...(listing.description ? { description: listing.description.slice(0, 200) } : {}),
+      ...(listing.docsUrl && /^https?:\/\//i.test(listing.docsUrl) ? { url: listing.docsUrl } : {}),
+    })),
+  };
+}
+
 /** `<script type="application/ld+json">` 에 넣을 안전한 문자열. `<` 를 이스케이프해 조기 종료를 막는다. */
 export function jsonLdScriptContent(data: unknown): string {
   return JSON.stringify(data).replace(/</g, "\\u003c");

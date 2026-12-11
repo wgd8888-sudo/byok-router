@@ -1,6 +1,13 @@
 import { evaluateSlot } from "@/src/lib/router-engine";
 import { jsonOk } from "@/src/lib/http";
 import { authConfig } from "@/src/lib/auth";
+import {
+  AUDIT_TRAIL,
+  AUDIT_TRAIL_LIMIT,
+  AUDIT_TRAIL_MAX_WRITES_PER_HOUR,
+  AUDIT_TRAIL_NOTE,
+  PERSISTED_AUDIT_EVENTS,
+} from "@/src/lib/audit-trail";
 import { CATEGORY_META, CATEGORY_ORDER, PROVIDER_LIST } from "@/src/lib/providers";
 import { firestoreConfigured, firestoreCredentialMode, firestoreLastError } from "@/src/lib/repository";
 import { getRuntime } from "@/src/lib/runtime";
@@ -53,6 +60,15 @@ export async function GET(): Promise<Response> {
       requires: "admin session (BYOK_ADMIN_PASSWORD) + ?run=1",
       note: "테스트 문서 1건을 만들어 updateMask+increment 로 더하고, 다시 읽어 확인한 뒤 삭제합니다. 매 요청 점검이 아니므로 무료 쓰기 한도를 낭비하지 않습니다.",
     },
+    /** 보안 감사 이벤트 영속화 — 테넌트별 문서 1건, 최근 40건, 시간당 쓰기 상한. */
+    auditTrail: {
+      collection: AUDIT_TRAIL,
+      events: PERSISTED_AUDIT_EVENTS,
+      keptPerTenant: AUDIT_TRAIL_LIMIT,
+      maxWritesPerHour: AUDIT_TRAIL_MAX_WRITES_PER_HOUR,
+      api: "/api/v1/audit?persisted=1",
+      note: AUDIT_TRAIL_NOTE,
+    },
     auth: {
       locked: auth.locked,
       mode: auth.locked ? "admin-session" : "open-demo",
@@ -96,7 +112,7 @@ export async function GET(): Promise<Response> {
       market:
         "credits + free daily limit, no payment collection; in-app call console (/market); per-caller call history (no body/keys, clearable)",
       audit:
-        "hash chain with per-tenant actor labels (hashed, no uid); /api/v1/audit?owner=me|t_… — admin: all or one tenant, member: own tenant only",
+        "hash chain with per-tenant actor labels (hashed, no uid); /api/v1/audit?owner=me|t_… — admin: all or one tenant, member: own tenant only; security events mirrored to auditTrail/{tenant label} (last 40, 120 writes/hour per instance) and returned with ?persisted=1",
       sessions:
         "stateless HMAC user sessions + server-side revocation (userSessionMeta/{uid}.revokedBefore, 15s read cache): POST /api/auth/logout-all invalidates every earlier token and best-effort revokes Firebase IDP refresh tokens (Identity Toolkit accounts:update validSince) — router revocation always wins, idpRevoked/idpReason report the IDP outcome; the outcome is stored on the same userSessionMeta doc (idpRevoked/idpReason/idpCode/idpVersion, no uid or token) and surfaced as lastLogoutAll in /api/auth/session and /dashboard — also for a signature-valid revoked cookie (so the '세션 종료' screen shows when and whether the IDP was cut; no uid/email in the summary); admin sessions are cookie-clear only",
       counters:

@@ -214,8 +214,9 @@ describe("로그아웃 경로 정리", () => {
       version: string;
       auth: { protectedEndpoints: string[] };
       features: Record<string, string>;
+      auditTrail: { collection: string; keptPerTenant: number; maxWritesPerHour: number; events: string[]; api: string };
     };
-    expect(data.version).toBe("0.2.10");
+    expect(data.version).toBe("0.2.11");
     expect(data.auth.protectedEndpoints).toContain("/api/auth/logout-all");
     expect(data.features.sessions).toContain("revokedBefore");
     // v0.2.8: Firebase IDP(refresh token) best-effort 폐기까지 광고한다.
@@ -228,6 +229,15 @@ describe("로그아웃 경로 정리", () => {
     expect(data.features.sessions).toContain("revoked cookie");
     // v0.2.10: 카운터 자기 점검 경로를 광고한다(수동·제한적 실행).
     expect(data.features.counters).toContain("/api/health/counters?run=1");
+    // v0.2.11: 보안 이벤트 영속 기록(auditTrail)을 광고한다.
+    expect(data.auditTrail).toMatchObject({
+      collection: "auditTrail",
+      keptPerTenant: 40,
+      maxWritesPerHour: 120,
+      api: "/api/v1/audit?persisted=1",
+    });
+    expect(data.auditTrail.events).toContain("session.revoke_all");
+    expect(data.features.audit).toContain("auditTrail");
   });
 });
 

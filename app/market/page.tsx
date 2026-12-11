@@ -1,5 +1,8 @@
+import { Suspense } from "react";
 import { MarketBoard } from "@/components/market-board";
+import { loadPublicListingsForPage } from "@/src/lib/market-page";
 import { pageMetadata } from "@/src/lib/site";
+import { jsonLdScriptContent, marketListJsonLd } from "@/src/lib/structured-data";
 
 export const dynamic = "force-dynamic";
 
@@ -10,6 +13,46 @@ export const metadata = pageMetadata({
   path: "/market",
 });
 
+function MarketSkeleton() {
+  return (
+    <div className="mx-auto max-w-5xl px-5 pb-16 pt-8" data-testid="market-skeleton">
+      <p className="text-[11px] font-semibold uppercase tracking-wider text-muted">공식 API 공유 마켓</p>
+      <h1 className="mt-1 text-2xl font-bold tracking-tight">내가 만든 API를 필요한 사람에게</h1>
+      <div className="mt-6 grid gap-4 lg:grid-cols-[minmax(0,1fr)_360px]">
+        <div className="space-y-3">
+          <div className="h-5 w-40 animate-pulse rounded bg-panel-2" />
+          <div className="h-20 animate-pulse rounded-2xl border border-line bg-panel" />
+          <div className="h-28 animate-pulse rounded-2xl border border-line bg-panel" />
+        </div>
+        <div className="h-40 animate-pulse rounded-3xl border border-line bg-panel" />
+      </div>
+    </div>
+  );
+}
+
+/**
+ * 목록을 서버에서 읽어 첫 HTML 에 싣는다. 스트리밍(Suspense)이라 제목·뼈대는 먼저 보이고
+ * 목록은 저장소 응답이 오는 대로 채워진다. 공개 필드만 실린다(`publicListing`).
+ */
+async function MarketWithInitialData() {
+  const initial = await loadPublicListingsForPage();
+  return (
+    <>
+      {initial.listings.length > 0 ? (
+        <script
+          dangerouslySetInnerHTML={{ __html: jsonLdScriptContent(marketListJsonLd(initial.listings)) }}
+          type="application/ld+json"
+        />
+      ) : null}
+      <MarketBoard initial={initial} />
+    </>
+  );
+}
+
 export default function MarketPage() {
-  return <MarketBoard />;
+  return (
+    <Suspense fallback={<MarketSkeleton />}>
+      <MarketWithInitialData />
+    </Suspense>
+  );
 }

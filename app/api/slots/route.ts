@@ -1,4 +1,5 @@
 import { appendAudit, auditActorLabel } from "@/src/lib/audit";
+import { persistAuditEntry } from "@/src/lib/audit-trail";
 import { fingerprintSecret, maskSecret } from "@/src/lib/crypto";
 import { jsonError, jsonOk, readJsonBody } from "@/src/lib/http";
 import { getRuntime } from "@/src/lib/runtime";
@@ -59,13 +60,15 @@ export async function POST(request: Request): Promise<Response> {
   }
 
   const record = await repository.create(parsed.value);
-  appendAudit({
+  const auditEntry = appendAudit({
     event: "slot.created",
     actor: auditActorLabel(guard.principal.ownerId),
     slotId: record.id,
     providerId: record.providerId,
     note: `${record.category} · 월 ${record.monthlyQuota}회`,
   });
+  // 보안 이벤트만 테넌트별 문서에 남긴다(best-effort — 실패해도 등록은 성공).
+  await persistAuditEntry(auditEntry);
 
   // 원문·봉투·지문은 응답에 싣지 않는다.
   return jsonOk({ slot: toPublicSlot(record) }, 201);

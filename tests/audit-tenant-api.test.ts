@@ -1,11 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { GET as auditGet } from "@/app/api/v1/audit/route";
 import { POST as slotsPost } from "@/app/api/slots/route";
+import { DELETE as slotDelete } from "@/app/api/slots/[id]/route";
 import { POST as proxyPost } from "@/app/api/v1/proxy/route";
 import { POST as invitesPost } from "@/app/api/share/invites/route";
 import { POST as redeemPost } from "@/app/api/share/redeem/route";
 import { POST as sharedProxyPost } from "@/app/api/v1/share/[code]/route";
 import { auditActorLabel, resetAudit } from "@/src/lib/audit";
+import { resetAuditTrailGateForTests } from "@/src/lib/audit-trail";
 import { SESSION_COOKIE, issueSession } from "@/src/lib/auth";
 import { resetDocStoreForTests } from "@/src/lib/doc-store";
 import { resetRepositoryForTests } from "@/src/lib/repository";
@@ -24,6 +26,7 @@ beforeEach(() => {
   process.env.BYOK_INSECURE_COOKIES = "1";
   resetRepositoryForTests();
   resetAudit();
+  resetAuditTrailGateForTests();
   resetDocStoreForTests();
 });
 
@@ -65,6 +68,18 @@ interface AuditResponse {
   selfActor: string;
   tenants: Array<{ actor: string; count: number }> | null;
   chain: { valid: boolean; checked: number; scope: string };
+  persisted: PersistedTrail | null;
+  persistedHow: string;
+}
+
+interface PersistedTrail {
+  available: boolean;
+  tenant: string;
+  entries: Array<{ seq: number; event: string; actor?: string; slotId?: string; note?: string; hash: string }>;
+  kept: number;
+  total: number;
+  selfValid: boolean;
+  invalidSeq: number[];
 }
 
 async function readAudit(url: string, cookie?: string): Promise<{ status: number; data: AuditResponse }> {
@@ -191,5 +206,84 @@ describe("GET /api/v1/audit 테넌트 필터", () => {
     // 제3의 테넌트에게는 보이지 않는다.
     const otherView = await readAudit(`${AUDIT}?limit=50`, userCookie("carol"));
     expect(otherView.data.entries).toHaveLength(0);
+  });
+});
+
+describe("GET /api/v1/audit?persisted=1 — 보안 이벤트 영속 기록(v0.2.11)", () => {
+  async function createSlot(uid: string, label = "키"): Promise<string> {
+    const response = await slotsPost(
+      post(
+        "http://localhost/api/slots",
+        { providerId: "openai", label, apiKey: `sk-trail-${uid}-1234567890` },
+        userCookie(uid),
+      ),
+    );
+    expect(response.status).toBe(201);
+    return ((await response.json()) as { slot: { id: string } }).slot.id;
+  }
+
+  it("persisted 를 요청하지 않으면 영속 문서를 읽지 않고 방법만 안내한다", async () => {
+    await createSlot("alice");
+
+    const { status, data } = await readAudit(AUDIT, userCookie("alice"));
+    expect(status).toBe(200);
+    expect(data.persisted).toBeNull();
+    expect(data.persistedHow).toContain("persisted=1");
+  });
+
+  it("사용자는 본인 테넌트의 보안 이벤트만 받고 프록시 이벤트는 저장하지 않는다", async () => {
+    await createSlot("alice");
+    await createSlot("bob");
+    expect(
+      (await proxyPost(post("http://localhost/api/v1/proxy", { providerId: "openai", prompt: "영속" }, userCookie("alice")))).status,
+    ).toBe(200);
+
+    const { data } = await readAudit(`${AUDIT}?persisted=1`, userCookie("alice"));
+
+    expect(data.persisted).toMatchObject({ available: true, tenant: ALICE, selfValid: true, total: 1 });
+    expect(data.persisted?.entries.map((entry) => entry.event)).toEqual(["slot.created"]);
+    expect(data.persisted?.entries[0].actor).toBe(ALICE);
+    // 프록시 요청은 메모리 체인에는 있어도 영속 기록에는 없다.
+    expect(data.entries.some((entry) => entry.event === "proxy.request")).toBe(true);
+    const serialized = JSON.stringify(data.persisted);
+    expect(serialized).not.toContain("u_alice");
+    expect(serialized).not.toContain("alice@example.com");
+    expect(serialized).not.toContain("sk-trail");
+  });
+
+  it("관리자는 테넌트를 지정해야 영속 기록을 받는다", async () => {
+    await createSlot("alice");
+
+    const all = await readAudit(`${AUDIT}?persisted=1`, adminCookie());
+    expect(all.status).toBe(200);
+    expect(all.data.persisted).toBeNull();
+    expect(all.data.persistedHow).toContain("owner");
+
+    const aliceOnly = await readAudit(`${AUDIT}?owner=${ALICE}&persisted=1`, adminCookie());
+    expect(aliceOnly.data.persisted?.tenant).toBe(ALICE);
+    expect(aliceOnly.data.persisted?.entries.map((entry) => entry.event)).toEqual(["slot.created"]);
+  });
+
+  it("사용자는 남의 테넌트 영속 기록에 닿지 못한다(403)", async () => {
+    await createSlot("alice");
+    const response = await auditGet(get(`${AUDIT}?owner=${BOB}&persisted=1`, userCookie("alice")));
+    expect(response.status).toBe(403);
+  });
+
+  it("메모리 체인이 날아가도(재시작·인스턴스 교체) 영속 기록은 남는다", async () => {
+    const slotId = await createSlot("alice");
+    const removed = await slotDelete(
+      new Request(`http://localhost/api/slots/${slotId}`, { method: "DELETE", headers: { cookie: userCookie("alice") } }),
+      { params: Promise.resolve({ id: slotId }) },
+    );
+    expect(removed.status).toBe(200);
+
+    resetAudit(); // 재시작 흉내 — 프로세스 메모리 체인만 비운다.
+
+    const { data } = await readAudit(`${AUDIT}?persisted=1`, userCookie("alice"));
+    expect(data.entries).toHaveLength(0);
+    expect(data.persisted?.entries.map((entry) => entry.event)).toEqual(["slot.deleted", "slot.created"]);
+    expect(data.persisted?.total).toBe(2);
+    expect(data.persisted?.selfValid).toBe(true);
   });
 });

@@ -51,6 +51,16 @@ interface HealthPayload {
   };
 }
 
+interface PersistedAuditViewPayload {
+  available: boolean;
+  tenant: string;
+  entries: AuditEntry[];
+  kept: number;
+  total: number;
+  selfValid: boolean;
+  invalidSeq: number[];
+}
+
 interface AuditPayload {
   entries: AuditEntry[];
   total: number;
@@ -60,6 +70,8 @@ interface AuditPayload {
   selfActor: string;
   tenants: Array<{ actor: string; count: number; firstSeq: number; lastSeq: number }> | null;
   chain: { valid: boolean; checked: number; scope?: string };
+  persisted: PersistedAuditViewPayload | null;
+  persistedHow?: string;
 }
 
 interface SessionPayload {
@@ -131,7 +143,7 @@ export function Dashboard() {
   useEffect(() => {
     if (!session?.authenticated) return;
     let cancelled = false;
-    const params = new URLSearchParams({ limit: "12" });
+    const params = new URLSearchParams({ limit: "12", persisted: "1" });
     if (auditOwner !== "all") params.set("owner", auditOwner);
     void (async () => {
       try {
@@ -624,6 +636,53 @@ export function Dashboard() {
               ) : null}
             </tbody>
           </table>
+        </div>
+
+        {/* 영속 감사 기록 — 메모리 체인이 재시작으로 빗으면 여기서 본다. */}
+        <div className="border-t border-line bg-panel px-6 py-4" data-testid="persisted-audit">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-xs font-semibold">영속 감사 기록 (보안 이벤트)</h3>
+              <p className="mt-0.5 text-[10px] leading-relaxed text-muted">
+                슬롯 등록·킬/재개·삭제·쿨다운 해제·전체 로그아웃만 테넌트별 문서에 최근 40건 남깁니다. 인스턴스가
+                바뀌거나 재시작해도 유지되며 uid·이메일·키는 저장하지 않습니다.
+              </p>
+            </div>
+            {audit?.persisted ? (
+              <span
+                className={`mono inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[10px] uppercase tracking-wider ${
+                  audit.persisted.available && audit.persisted.selfValid
+                    ? "border-accent/30 bg-accent-soft text-accent"
+                    : "border-warn/30 bg-warn-soft text-warn"
+                }`}
+              >
+                {audit.persisted.available
+                  ? audit.persisted.selfValid
+                    ? "hash ok"
+                    : "hash mismatch"
+                  : "조회 실패"}{" "}
+                · {audit.persisted.kept}/{audit.persisted.total}건
+              </span>
+            ) : null}
+          </div>
+          {audit?.persisted == null ? (
+            <p className="mt-2 text-[11px] text-muted">
+              {audit?.persistedHow ?? "영속 기록을 불러오는 중입니다."}
+            </p>
+          ) : audit.persisted.entries.length === 0 ? (
+            <p className="mt-2 text-[11px] text-muted">아직 저장된 보안 이벤트가 없습니다.</p>
+          ) : (
+            <ul className="mt-2 space-y-1">
+              {audit.persisted.entries.slice(0, 8).map((entry) => (
+                <li className="flex flex-wrap items-center gap-2 text-[11px]" key={`${entry.seq}_${entry.hash.slice(0, 8)}`}>
+                  <span className="mono text-muted">{entry.ts.slice(5, 16).replace("T", " ")}</span>
+                  <span className="font-medium">{AUDIT_LABEL[entry.event] ?? entry.event}</span>
+                  <span className="mono text-muted">{entry.slotId ?? entry.actor ?? "—"}</span>
+                  {entry.note ? <span className="truncate text-muted">{entry.note}</span> : null}
+                </li>
+              ))}
+            </ul>
+          )}
         </div>
       </section>
     </div>

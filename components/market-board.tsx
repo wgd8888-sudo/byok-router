@@ -15,6 +15,17 @@ import {
 import { CATEGORY_META, CATEGORY_ORDER } from "@/src/lib/providers";
 import type { ApiCategory } from "@/src/lib/types";
 
+interface MyListing extends Listing {
+  stats: { todayCalls: number; weekCalls: number; totalCalls: number; credits: number };
+  estimatedRevenueKrw: number;
+}
+
+const inputClass =
+  "w-full rounded-xl border border-line bg-canvas px-3 py-2 text-sm outline-none transition focus:border-accent/60 focus:ring-2 focus:ring-accent/20";
+
+/** 이 나이를 넘긴 서버 초기 데이터는 낡았다고 보고 한 번 다시 읽는다(서버 캐시 TTL 과 같다). */
+export const MARKET_CLIENT_STALE_MS = 30_000;
+
 interface Listing {
   id: string;
   ownerLabel: string;
@@ -33,13 +44,15 @@ interface Listing {
   status: "active" | "paused";
 }
 
-interface MyListing extends Listing {
-  stats: { todayCalls: number; weekCalls: number; totalCalls: number; credits: number };
-  estimatedRevenueKrw: number;
+/** 서버 컴포넌트(`/market`)가 넘기는 초기 데이터. 공개 필드만 담겨 있다. */
+export interface MarketInitialData {
+  listings: Listing[];
+  /** 서버가 목록을 읽은 지 지난 시간(ms). 캐시에서 왔으면 그 나이다. */
+  ageMs: number;
+  cached: boolean;
+  /** 저장소 조회 실패로 빈 목록을 받은 경우. */
+  degraded: boolean;
 }
-
-const inputClass =
-  "w-full rounded-xl border border-line bg-canvas px-3 py-2 text-sm outline-none transition focus:border-accent/60 focus:ring-2 focus:ring-accent/20";
 
 function chipClass(active: boolean): string {
   return `inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] transition ${
@@ -49,11 +62,16 @@ function chipClass(active: boolean): string {
   }`;
 }
 
-export function MarketBoard() {
-  const [listings, setListings] = useState<Listing[]>([]);
+export function MarketBoard({ initial = null }: { initial?: MarketInitialData | null } = {}) {
+  const [listings, setListings] = useState<Listing[]>(initial?.listings ?? []);
   const [mine, setMine] = useState<MyListing[]>([]);
   const [signedIn, setSignedIn] = useState<boolean | null>(null);
-  const [loading, setLoading] = useState(true);
+  // 서버가 목록을 실어 보냈으면 로딩 표시 없이 바로 그린다.
+  const [loading, setLoading] = useState(initial === null);
+  /** 목록이 어디서 왔는지 — 화면에 지연 여부를 숨기지 않고 알린다. */
+  const [dataSource, setDataSource] = useState<"server" | "cache" | "client">(
+    initial ? (initial.cached ? "cache" : "server") : "client",
+  );
   const [message, setMessage] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
 
   const [name, setName] = useState("");
@@ -68,24 +86,16 @@ export function MarketBoard() {
   const [historyRevision, setHistoryRevision] = useState(0);
   const [filter, setFilter] = useState<MarketFilter>(DEFAULT_MARKET_FILTER);
 
-  const load = useCallback(async (fresh = false) => {
+  /** 목록만 따로 읽는다. 서버 초기 데이터가 신선하면 마운트 때 부르지 않는다. */
+  const loadListings = useCallback(async (fresh = false) => {
     setLoading(true);
     try {
-      const [listResponse, sessionResponse] = await Promise.all([
-        fetch(`/api/market/listings${fresh ? "?fresh=1" : ""}`, { cache: "no-store" }),
-        fetch("/api/auth/session", { cache: "no-store" }),
-      ]);
+      const listResponse = await fetch(`/api/market/listings${fresh ? "?fresh=1" : ""}`, { cache: "no-store" });
+      if (!listResponse.ok) throw new Error("listings_unavailable");
       const listData = (await listResponse.json()) as { listings: Listing[] };
       setListings(listData.listings ?? []);
-      const session = (await sessionResponse.json()) as { authenticated: boolean };
-      setSignedIn(session.authenticated);
-      if (session.authenticated) {
-        const mineResponse = await fetch("/api/market/listings/mine", { cache: "no-store" });
-        if (mineResponse.ok) {
-          const mineData = (await mineResponse.json()) as { listings: MyListing[] };
-          setMine(mineData.listings ?? []);
-        }
-      }
+      setDataSource("client");
+      setMessage((current) => (current?.text === "목록을 불러오지 못했습니다." ? null : current));
     } catch {
       setMessage({ kind: "error", text: "목록을 불러오지 못했습니다." });
     } finally {
@@ -93,9 +103,44 @@ export function MarketBoard() {
     }
   }, []);
 
+  /** 세션과 내 목록. 목록 표시를 막지 않는다(실패해도 공개 목록은 그대로 보인다). */
+  const loadSession = useCallback(async () => {
+    try {
+      const sessionResponse = await fetch("/api/auth/session", { cache: "no-store" });
+      const session = (await sessionResponse.json()) as { authenticated: boolean };
+      setSignedIn(session.authenticated);
+      if (!session.authenticated) {
+        setMine([]);
+        return;
+      }
+      const mineResponse = await fetch("/api/market/listings/mine", { cache: "no-store" });
+      if (mineResponse.ok) {
+        const mineData = (await mineResponse.json()) as { listings: MyListing[] };
+        setMine(mineData.listings ?? []);
+      }
+    } catch {
+      setSignedIn((current) => current ?? false);
+    }
+  }, []);
+
+  const refresh = useCallback(
+    async (fresh = true) => {
+      await Promise.all([loadListings(fresh), loadSession()]);
+    },
+    [loadListings, loadSession],
+  );
+
   useEffect(() => {
-    void load();
-  }, [load]);
+    void (async () => {
+      await loadSession();
+      // 서버가 최근에 읽은 목록을 보냈으면 그대로 그리고, 낡았거나(30초 이상) 실패했으면 한 번 더 읽는다.
+      if (initial === null || initial.degraded || initial.ageMs >= MARKET_CLIENT_STALE_MS) {
+        await loadListings(false);
+      }
+    })();
+    // 초기 데이터는 서버 렌더에서 한 번만 온다.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   async function create(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -125,7 +170,7 @@ export function MarketBoard() {
       setDescription("");
       setEndpointUrl("");
       setPayoutUrl("");
-      await load(true);
+      await refresh(true);
     } finally {
       setBusy(false);
     }
@@ -137,7 +182,7 @@ export function MarketBoard() {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ status }),
     });
-    await load(true);
+    await refresh(true);
   }
 
   const visible = useMemo(() => filterAndSortListings(listings, filter), [listings, filter]);
@@ -157,7 +202,7 @@ export function MarketBoard() {
         </div>
         <button
           className="inline-flex items-center gap-1.5 rounded-xl border border-line bg-panel px-3 py-2 text-xs text-muted hover:text-ink"
-          onClick={() => void load()}
+          onClick={() => void refresh(true)}
           type="button"
         >
           <RefreshCw className="h-3.5 w-3.5" /> 새로고침
@@ -176,8 +221,17 @@ export function MarketBoard() {
 
       <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_360px]">
         <section className="space-y-3">
-          <h2 className="flex items-center gap-2 text-base font-semibold">
+          <h2 className="flex flex-wrap items-center gap-2 text-base font-semibold">
             <ShoppingBag className="h-4 w-4 text-accent" /> 공개된 API ({filterActive ? `${visible.length} / ${listings.length}` : listings.length})
+            <span className="ml-auto text-[10px] font-normal text-muted" data-testid="market-data-source">
+              {loading
+                ? "새로 불러오는 중…"
+                : dataSource === "cache"
+                  ? "서버 캐시에서 바로 표시 · 최대 30초 지연"
+                  : dataSource === "server"
+                    ? "서버에서 바로 읽은 목록"
+                    : "방금 새로 불러온 목록"}
+            </span>
           </h2>
 
           <div className="space-y-2 rounded-2xl border border-line bg-panel p-3">
@@ -237,7 +291,7 @@ export function MarketBoard() {
             </div>
           </div>
 
-          {loading ? (
+          {loading && listings.length === 0 ? (
             <p className="flex items-center gap-2 rounded-2xl border border-line bg-panel px-4 py-10 text-xs text-muted">
               <LoaderCircle className="h-4 w-4 animate-spin" /> 불러오는 중…
             </p>

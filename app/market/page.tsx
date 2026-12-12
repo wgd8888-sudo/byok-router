@@ -1,5 +1,6 @@
 import { Suspense } from "react";
 import { MarketBoard } from "@/components/market-board";
+import { sharedListingsLoader } from "@/src/lib/market-data-cache";
 import { loadPublicListingsForPage } from "@/src/lib/market-page";
 import { pageMetadata } from "@/src/lib/site";
 import { jsonLdScriptContent, marketListJsonLd } from "@/src/lib/structured-data";
@@ -35,7 +36,8 @@ function MarketSkeleton() {
  * 목록은 저장소 응답이 오는 대로 채워진다. 공개 필드만 실린다(`publicListing`).
  */
 async function MarketWithInitialData() {
-  const initial = await loadPublicListingsForPage();
+  // 인스턴스 간 데이터 캐시를 먼저 보고, 없거나 실패하면 프로세스 캐시로 폴백한다.
+  const initial = await loadPublicListingsForPage({ shared: sharedListingsLoader });
   return (
     <>
       {initial.listings.length > 0 ? (

@@ -214,9 +214,23 @@ describe("로그아웃 경로 정리", () => {
       version: string;
       auth: { protectedEndpoints: string[] };
       features: Record<string, string>;
-      auditTrail: { collection: string; keptPerTenant: number; maxWritesPerHour: number; events: string[]; api: string };
+      auditTrail: {
+        collection: string;
+        keptPerTenant: number;
+        maxWritesPerHour: number;
+        events: string[];
+        api: string;
+        crossTenant: { api: string; maxTenants: number; ttlSeconds: number; requires: string };
+      };
+      marketCache: {
+        shared: string;
+        tag: string;
+        revalidateSeconds: number;
+        fallback: string;
+        invalidation: string;
+      };
     };
-    expect(data.version).toBe("0.2.11");
+    expect(data.version).toBe("0.2.12");
     expect(data.auth.protectedEndpoints).toContain("/api/auth/logout-all");
     expect(data.features.sessions).toContain("revokedBefore");
     // v0.2.8: Firebase IDP(refresh token) best-effort 폐기까지 광고한다.
@@ -238,6 +252,23 @@ describe("로그아웃 경로 정리", () => {
     });
     expect(data.auditTrail.events).toContain("session.revoke_all");
     expect(data.features.audit).toContain("auditTrail");
+    // v0.2.12: 관리자 전 테넌트 영속 기록 요약(읽기 상한·30초 캐시).
+    expect(data.auditTrail.crossTenant).toMatchObject({
+      api: "/api/v1/audit?persisted=1&owner=all",
+      maxTenants: 20,
+      ttlSeconds: 30,
+      requires: "admin session",
+    });
+    expect(data.features.audit).toContain("cross-tenant summary");
+    // v0.2.12: 공개 마켓 목록을 인스턴스 간 데이터 캐시로 공유하고, 등록·중지·삭제 시 태그 무효화.
+    expect(data.marketCache).toMatchObject({
+      shared: "next data cache (unstable_cache)",
+      tag: "market-public-listings",
+      revalidateSeconds: 30,
+      invalidation: "create/pause/delete → revalidateTag",
+    });
+    expect(data.marketCache.fallback).toContain("process memory");
+    expect(data.features.market).toContain("cross-instance Next data cache");
   });
 });
 

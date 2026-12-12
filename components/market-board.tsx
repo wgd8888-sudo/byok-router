@@ -50,6 +50,8 @@ export interface MarketInitialData {
   /** 서버가 목록을 읽은 지 지난 시간(ms). 캐시에서 왔으면 그 나이다. */
   ageMs: number;
   cached: boolean;
+  /** 인스턴스 간 공유 캐시에서 왔는지, 이 인스턴스 캐시로 폴백했는지. */
+  source?: "shared" | "process";
   /** 저장소 조회 실패로 빈 목록을 받은 경우. */
   degraded: boolean;
 }
@@ -72,6 +74,8 @@ export function MarketBoard({ initial = null }: { initial?: MarketInitialData | 
   const [dataSource, setDataSource] = useState<"server" | "cache" | "client">(
     initial ? (initial.cached ? "cache" : "server") : "client",
   );
+  /** 어떤 캐시 계층인지(인스턴스 간 공유 / 이 인스턴스). */
+  const [dataSourceLayer, setDataSourceLayer] = useState<"shared" | "process">(initial?.source ?? "process");
   const [message, setMessage] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
 
   const [name, setName] = useState("");
@@ -92,9 +96,10 @@ export function MarketBoard({ initial = null }: { initial?: MarketInitialData | 
     try {
       const listResponse = await fetch(`/api/market/listings${fresh ? "?fresh=1" : ""}`, { cache: "no-store" });
       if (!listResponse.ok) throw new Error("listings_unavailable");
-      const listData = (await listResponse.json()) as { listings: Listing[] };
+      const listData = (await listResponse.json()) as { listings: Listing[]; source?: "shared" | "process" };
       setListings(listData.listings ?? []);
       setDataSource("client");
+      setDataSourceLayer(listData.source === "shared" ? "shared" : "process");
       setMessage((current) => (current?.text === "목록을 불러오지 못했습니다." ? null : current));
     } catch {
       setMessage({ kind: "error", text: "목록을 불러오지 못했습니다." });
@@ -227,7 +232,7 @@ export function MarketBoard({ initial = null }: { initial?: MarketInitialData | 
               {loading
                 ? "새로 불러오는 중…"
                 : dataSource === "cache"
-                  ? "서버 캐시에서 바로 표시 · 최대 30초 지연"
+                  ? `${dataSourceLayer === "shared" ? "공유 캐시" : "인스턴스 캐시"}에서 바로 표시 · 최대 30초 지연`
                   : dataSource === "server"
                     ? "서버에서 바로 읽은 목록"
                     : "방금 새로 불러온 목록"}

@@ -61,6 +61,24 @@ interface PersistedAuditViewPayload {
   invalidSeq: number[];
 }
 
+interface PersistedAuditAllPayload {
+  available: boolean;
+  tenants: Array<{
+    tenant: string;
+    kept: number;
+    total: number;
+    selfValid: boolean;
+    invalidSeq: number[];
+    updatedAt: number;
+    latest: AuditEntry | null;
+  }>;
+  scanned: number;
+  truncated: boolean;
+  readCap: number;
+  cached: boolean;
+  ageMs: number;
+}
+
 interface AuditPayload {
   entries: AuditEntry[];
   total: number;
@@ -71,7 +89,10 @@ interface AuditPayload {
   tenants: Array<{ actor: string; count: number; firstSeq: number; lastSeq: number }> | null;
   chain: { valid: boolean; checked: number; scope?: string };
   persisted: PersistedAuditViewPayload | null;
+  /** 관리자가 owner=all 로 부를 때의 전 테넌트 요약(읽기 상한·30초 캐시). */
+  persistedAll: PersistedAuditAllPayload | null;
   persistedHow?: string;
+  persistedAllNote?: string;
 }
 
 interface SessionPayload {
@@ -648,24 +669,97 @@ export function Dashboard() {
                 바뀌거나 재시작해도 유지되며 uid·이메일·키는 저장하지 않습니다.
               </p>
             </div>
-            {audit?.persisted ? (
+            {audit?.persistedAll || audit?.persisted ? (
               <span
                 className={`mono inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[10px] uppercase tracking-wider ${
-                  audit.persisted.available && audit.persisted.selfValid
+                  (audit.persistedAll
+                    ? audit.persistedAll.available && audit.persistedAll.tenants.every((tenant) => tenant.selfValid)
+                    : audit.persisted!.available && audit.persisted!.selfValid)
                     ? "border-accent/30 bg-accent-soft text-accent"
                     : "border-warn/30 bg-warn-soft text-warn"
                 }`}
               >
-                {audit.persisted.available
-                  ? audit.persisted.selfValid
-                    ? "hash ok"
-                    : "hash mismatch"
-                  : "조회 실패"}{" "}
-                · {audit.persisted.kept}/{audit.persisted.total}건
+                {audit.persistedAll
+                  ? audit.persistedAll.available
+                    ? `전 테넌트 ${audit.persistedAll.tenants.length}곳`
+                    : "조회 실패"
+                  : audit.persisted!.available
+                    ? audit.persisted!.selfValid
+                      ? "hash ok"
+                      : "hash mismatch"
+                    : "조회 실패"}{" "}
+                {audit.persistedAll
+                  ? `· 읽기 ${audit.persistedAll.scanned}건${audit.persistedAll.truncated ? "+ 더 있음" : ""}`
+                  : `· ${audit.persisted!.kept}/${audit.persisted!.total}건`}
               </span>
             ) : null}
           </div>
-          {audit?.persisted == null ? (
+          {audit?.persistedAll ? (
+            audit.persistedAll.tenants.length === 0 ? (
+              <p className="mt-2 text-[11px] text-muted">아직 저장된 보안 이벤트가 없습니다.</p>
+            ) : (
+              <>
+                <div className="mt-2 overflow-x-auto">
+                  <table className="w-full min-w-[560px] text-left text-[11px]" data-testid="persisted-tenant-table">
+                    <thead className="text-[10px] uppercase tracking-wider text-muted">
+                      <tr>
+                        <th className="py-1.5 pr-3 font-medium">테넌트</th>
+                        <th className="py-1.5 pr-3 font-medium">최근 보안 이벤트</th>
+                        <th className="py-1.5 pr-3 font-medium">보관/누적</th>
+                        <th className="py-1.5 pr-3 font-medium">해시</th>
+                        <th className="py-1.5 pr-3 font-medium">갱신</th>
+                        <th className="py-1.5 font-medium">상세</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {audit.persistedAll.tenants.map((tenant) => (
+                        <tr className="border-t border-line/70" key={tenant.tenant}>
+                          <td className="mono py-1.5 pr-3">{tenant.tenant}</td>
+                          <td className="py-1.5 pr-3">
+                            {tenant.latest ? (
+                              <>
+                                {AUDIT_LABEL[tenant.latest.event] ?? tenant.latest.event}{" "}
+                                <span className="mono text-muted">{tenant.latest.ts.slice(5, 16).replace("T", " ")}</span>
+                              </>
+                            ) : (
+                              <span className="text-muted">—</span>
+                            )}
+                          </td>
+                          <td className="mono py-1.5 pr-3">
+                            {tenant.kept}/{tenant.total}
+                          </td>
+                          <td className="py-1.5 pr-3">
+                            <span className={tenant.selfValid ? "text-accent" : "text-warn"}>
+                              {tenant.selfValid ? "ok" : `mismatch ${tenant.invalidSeq.slice(0, 3).join(",")}`}
+                            </span>
+                          </td>
+                          <td className="mono py-1.5 pr-3 text-muted">
+                            {tenant.updatedAt > 0
+                              ? new Date(tenant.updatedAt).toISOString().slice(5, 16).replace("T", " ")
+                              : "—"}
+                          </td>
+                          <td className="py-1.5">
+                            <button
+                              className="rounded-lg border border-line px-2 py-0.5 text-[10px] hover:border-accent/50"
+                              onClick={() => setAuditOwner(tenant.tenant)}
+                              type="button"
+                            >
+                              보기
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <p className="mt-2 text-[10px] leading-relaxed text-muted">
+                  {audit.persistedAllNote ??
+                    `문서 읽기는 최대 ${audit.persistedAll.readCap}건으로 제한합니다.`}{" "}
+                  {audit.persistedAll.cached ? `· ${Math.round(audit.persistedAll.ageMs / 1000)}초 전 결과` : "· 방금 읽음"}
+                </p>
+              </>
+            )
+          ) : audit?.persisted == null ? (
             <p className="mt-2 text-[11px] text-muted">
               {audit?.persistedHow ?? "영속 기록을 불러오는 중입니다."}
             </p>

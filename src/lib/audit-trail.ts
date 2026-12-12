@@ -233,3 +233,159 @@ export async function readPersistedAudit(
     return empty;
   }
 }
+
+/* ───────────────────────── 영속 기록 횡단(전 테넌트) 뷰 — 백로그 #21 ─────────────────────────
+ *
+ * 왜 필요한가
+ *  - 영속 감사 기록은 테넌트별 문서 1건(`auditTrail/{테넌트 라벨}`)이라 관리자도 "전체"를 한 번에 볼 수 없었다.
+ *    `?persisted=1&owner=t_…` 로 하나씩 지정해야 했고, 어느 테넌트에 기록이 있는지도 알 수 없었다.
+ *
+ * 안전 원칙
+ *  - **읽기 상한**: 컬렉션을 한 번 훑을 때 문서를 최대 `AUDIT_TRAIL_CROSS_MAX_TENANTS`(20)건까지만 읽는다
+ *    (Spark 무료 읽기 한도 보호). 상한에 걸려 더 있을 수 있으면 `truncated: true` 로 정직하게 알린다.
+ *  - **시간 상한**: 결과를 이 인스턴스에 30초 담아 둔다(`AUDIT_TRAIL_CROSS_TTL_MS`). 새로고침을 반복해도
+ *    읽기가 30초에 한 번으로 묶인다. `fresh` 로 건너뛸 수 있다.
+ *  - 테넌트 요약에는 uid·이메일·키 원문이 없다 — 저장된 문서 자체가 테넌트 라벨·불투명 ID 만 담는다.
+ *    항목을 내보낼 때도 `trailEntry` 의 허용 필드만 다시 고른다.
+ *  - 읽기 실패는 던지지 않고 `available: false` 로 알린다(관리자 화면이 깨지지 않게).
+ */
+export const AUDIT_TRAIL_CROSS_MAX_TENANTS = 20;
+export const AUDIT_TRAIL_CROSS_TTL_MS = 30_000;
+
+export const AUDIT_TRAIL_CROSS_NOTE =
+  `관리자 전체 뷰는 auditTrail 컬렉션을 한 번에 최대 ${AUDIT_TRAIL_CROSS_MAX_TENANTS}건까지만 읽고(문서 읽기 상한), ` +
+  `결과를 이 인스턴스에 ${AUDIT_TRAIL_CROSS_TTL_MS / 1000}초 담아 둡니다. 최근 갱신 순으로 정렬하며, ` +
+  "상한을 넘으면 더 있을 수 있음(truncated)으로 표시합니다.";
+
+export interface PersistedAuditTenantSummary {
+  /** 테넌트 라벨(t_…). */
+  tenant: string;
+  /** 지금 보관 중인 건수(최대 40). */
+  kept: number;
+  /** 누적 건수(링 버퍼 밖으로 밀린 것 포함). */
+  total: number;
+  /** 각 항목의 자체 해시가 모두 맞는지. */
+  selfValid: boolean;
+  /** 해시가 맞지 않는 항목의 seq. */
+  invalidSeq: number[];
+  /** 문서가 마지막으로 갱신된 시각(ms). 알 수 없으면 0. */
+  updatedAt: number;
+  /** 가장 최근 항목 1건(허용 필드만). 기록이 없으면 null. */
+  latest: AuditEntry | null;
+}
+
+export interface PersistedAuditAllView {
+  available: boolean;
+  /** 최근 갱신 순. */
+  tenants: PersistedAuditTenantSummary[];
+  /** 이번에 실제로 읽은 문서 수(읽기 비용). */
+  scanned: number;
+  /** 상한에 걸려 더 있을 수 있는지. */
+  truncated: boolean;
+  /** 이 상한이 적용됐는지(문서 수). */
+  readCap: number;
+  /** 이 인스턴스 캐시에서 바로 줬는지. */
+  cached: boolean;
+  ageMs: number;
+}
+
+function trailEntries(data: Record<string, unknown>): AuditEntry[] {
+  return Array.isArray(data.entries)
+    ? data.entries.filter(isTrailEntry).map((entry) => trailEntry(entry) as unknown as AuditEntry)
+    : [];
+}
+
+export function summarizeTrailDoc(id: string, data: Record<string, unknown>): PersistedAuditTenantSummary | null {
+  const tenant = isAuditActorLabel(data.tenant) ? data.tenant : isAuditActorLabel(id) ? id : null;
+  if (!tenant) return null;
+  const entries = trailEntries(data);
+  const invalidSeq = entries.filter((entry) => !selfHashValid(entry)).map((entry) => entry.seq);
+  const latest = [...entries].sort((a, b) => b.seq - a.seq)[0] ?? null;
+  const updatedAt =
+    typeof data.updatedAt === "number" && Number.isFinite(data.updatedAt) ? data.updatedAt : 0;
+  return {
+    tenant,
+    kept: entries.length,
+    total: typeof data.total === "number" && Number.isFinite(data.total) ? data.total : entries.length,
+    selfValid: invalidSeq.length === 0,
+    invalidSeq,
+    updatedAt,
+    latest: latest ? (trailEntry(latest) as unknown as AuditEntry) : null,
+  };
+}
+
+interface CrossCacheEntry {
+  store: DocStore;
+  at: number;
+  view: Omit<PersistedAuditAllView, "cached" | "ageMs">;
+}
+
+let crossCache: CrossCacheEntry | null = null;
+
+/** 전 테넌트 뷰의 인스턴스 캐시를 비운다(테스트·운영 점검용). */
+export function invalidatePersistedAuditAllCache(): void {
+  crossCache = null;
+}
+
+export interface PersistedAuditAllOptions {
+  store?: DocStore;
+  now?: number;
+  /** 읽을 테넌트 문서 상한(기본 20, 최대 50). */
+  maxTenants?: number;
+  /** 인스턴스 캐시 수명(ms). */
+  ttlMs?: number;
+  /** 캐시를 건너뛰고 다시 읽는다. */
+  fresh?: boolean;
+}
+
+/**
+ * 모든 테넌트의 영속 감사 기록을 **요약 한 번에** 읽는다. **던지지 않는다.**
+ * 읽기 상한(문서 수)과 시간 상한(30초)을 함께 적용해 관리자 화면 새로고침이 무료 읽기 한도를 파먹지 않게 한다.
+ */
+export async function readPersistedAuditAll(
+  options: PersistedAuditAllOptions = {},
+): Promise<PersistedAuditAllView> {
+  const store = options.store ?? getDocStore();
+  const now = options.now ?? Date.now();
+  const ttlMs = options.ttlMs ?? AUDIT_TRAIL_CROSS_TTL_MS;
+  const maxTenants = Math.max(
+    1,
+    Math.min(50, Math.round(options.maxTenants ?? AUDIT_TRAIL_CROSS_MAX_TENANTS)),
+  );
+
+  const hit = crossCache;
+  if (!options.fresh && hit && hit.store === store) {
+    const ageMs = Math.max(0, now - hit.at);
+    if (ageMs < ttlMs) return { ...hit.view, cached: true, ageMs };
+  }
+
+  const empty: PersistedAuditAllView = {
+    available: false,
+    tenants: [],
+    scanned: 0,
+    truncated: false,
+    readCap: maxTenants,
+    cached: false,
+    ageMs: 0,
+  };
+
+  try {
+    // 상한 + 1 건을 읽어 "더 있을 수 있음"을 판단한다(읽기는 최대 21회).
+    const docs = await store.list(AUDIT_TRAIL, maxTenants + 1);
+    const summaries = docs
+      .map((doc) => summarizeTrailDoc(doc.id, doc.data))
+      .filter((summary): summary is PersistedAuditTenantSummary => summary !== null)
+      .sort((a, b) => b.updatedAt - a.updatedAt || a.tenant.localeCompare(b.tenant));
+    const view: Omit<PersistedAuditAllView, "cached" | "ageMs"> = {
+      available: true,
+      tenants: summaries.slice(0, maxTenants),
+      scanned: docs.length,
+      truncated: docs.length > maxTenants,
+      readCap: maxTenants,
+    };
+    crossCache = { store, at: now, view };
+    return { ...view, cached: false, ageMs: 0 };
+  } catch {
+    return empty;
+  }
+}

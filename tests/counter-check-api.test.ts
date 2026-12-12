@@ -75,7 +75,7 @@ describe("GET /api/health/counters", () => {
   it("관리자 세션 + ?run=1 이면 다섯 단계를 실행하고 테스트 문서를 남기지 않는다", async () => {
     const { response, data } = await call(CHECK, adminCookie());
     expect(response.status).toBe(200);
-    expect(data).toMatchObject({ ok: true, ran: true, version: "0.2.11", store: "memory", writes: 3 });
+    expect(data).toMatchObject({ ok: true, ran: true, version: "0.2.12", store: "memory", writes: 3 });
     expect(data.steps).toHaveLength(5);
     expect(data.steps?.every((step) => step.ok)).toBe(true);
     expect(await getDocStore().list(COUNTER_CHECK_COLLECTION)).toHaveLength(0);

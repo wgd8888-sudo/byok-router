@@ -1,4 +1,6 @@
 import { jsonError, jsonOk, readJsonBody } from "@/src/lib/http";
+// 공유 목록 캐시 무효화 훅 등록(등록·중지·삭제가 인스턴스 간 캐시까지 비운다).
+import "@/src/lib/market-data-cache";
 import { deleteListing, setListingStatus } from "@/src/lib/market";
 import { requirePrincipal } from "@/src/lib/session-user";
 

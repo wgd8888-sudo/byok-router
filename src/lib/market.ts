@@ -257,9 +257,42 @@ interface PublicListingsCacheEntry {
 // 프로세스(서버리스 인스턴스) 안에서만 쓰는 작은 메모. 저장소가 바뀌면(테스트 초기화 등) 자동으로 비운다.
 let publicListingsCache: PublicListingsCacheEntry | null = null;
 
-/** 목록이 바뀌면(등록·중지·삭제) 다음 읽기가 저장소를 다시 읽도록 캐시를 비운다. */
+/**
+ * 인스턴스 간 캐시(Next 데이터 캐시) 무효화 훅. `market-data-cache.ts` 가 등록한다.
+ * 이 파일이 `next/cache` 를 직접 import 하지 않도록 훅으로 분리했다(테스트·재사용성).
+ */
+type PublicListingsInvalidator = () => void | Promise<void>;
+let publicListingsInvalidator: PublicListingsInvalidator | null = null;
+
+export function registerPublicListingsInvalidator(invalidator: PublicListingsInvalidator | null): void {
+  publicListingsInvalidator = invalidator;
+}
+
+export function publicListingsInvalidatorRegistered(): boolean {
+  return publicListingsInvalidator !== null;
+}
+
+/** 테스트에서 훅을 떼어낸다. */
+export function resetPublicListingsInvalidatorForTests(): void {
+  publicListingsInvalidator = null;
+}
+
+/**
+ * 목록이 바뀌면(등록·중지·삭제) 다음 읽기가 저장소를 다시 읽도록 캐시를 비운다.
+ * 인스턴스 간 캐시가 연결돼 있으면 그 태그도 함께 무효화한다 — 실패해도 글쓰기는 성공이다.
+ */
 export function invalidatePublicListings(): void {
   publicListingsCache = null;
+  const invalidator = publicListingsInvalidator;
+  if (!invalidator) return;
+  try {
+    const result = invalidator();
+    if (result && typeof (result as Promise<void>).catch === "function") {
+      (result as Promise<void>).catch(() => {});
+    }
+  } catch {
+    // 요청 밖(스크립트·테스트)에서 Next 캐시 무효화가 실패해도 목록 쓰기는 그대로 둔다.
+  }
 }
 
 export interface PublicListingsResult {

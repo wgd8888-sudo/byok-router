@@ -7,7 +7,7 @@ import { POST as invitesPost } from "@/app/api/share/invites/route";
 import { POST as redeemPost } from "@/app/api/share/redeem/route";
 import { POST as sharedProxyPost } from "@/app/api/v1/share/[code]/route";
 import { auditActorLabel, resetAudit } from "@/src/lib/audit";
-import { resetAuditTrailGateForTests } from "@/src/lib/audit-trail";
+import { invalidatePersistedAuditAllCache, resetAuditTrailGateForTests } from "@/src/lib/audit-trail";
 import { SESSION_COOKIE, issueSession } from "@/src/lib/auth";
 import { resetDocStoreForTests } from "@/src/lib/doc-store";
 import { resetRepositoryForTests } from "@/src/lib/repository";
@@ -27,6 +27,7 @@ beforeEach(() => {
   resetRepositoryForTests();
   resetAudit();
   resetAuditTrailGateForTests();
+  invalidatePersistedAuditAllCache();
   resetDocStoreForTests();
 });
 
@@ -69,7 +70,27 @@ interface AuditResponse {
   tenants: Array<{ actor: string; count: number }> | null;
   chain: { valid: boolean; checked: number; scope: string };
   persisted: PersistedTrail | null;
+  persistedAll: PersistedTrailAll | null;
   persistedHow: string;
+  persistedAllNote?: string;
+}
+
+interface PersistedTrailAll {
+  available: boolean;
+  tenants: Array<{
+    tenant: string;
+    kept: number;
+    total: number;
+    selfValid: boolean;
+    invalidSeq: number[];
+    updatedAt: number;
+    latest: { seq: number; event: string; actor?: string; slotId?: string } | null;
+  }>;
+  scanned: number;
+  truncated: boolean;
+  readCap: number;
+  cached: boolean;
+  ageMs: number;
 }
 
 interface PersistedTrail {
@@ -254,14 +275,58 @@ describe("GET /api/v1/audit?persisted=1 — 보안 이벤트 영속 기록(v0.2.
   it("관리자는 테넌트를 지정해야 영속 기록을 받는다", async () => {
     await createSlot("alice");
 
+    // v0.2.12: 관리자가 owner 를 생략하면 전 테넌트 요약(persistedAll)을 받고, 한 테넌트의 상세는 owner 로 지정한다.
     const all = await readAudit(`${AUDIT}?persisted=1`, adminCookie());
     expect(all.status).toBe(200);
     expect(all.data.persisted).toBeNull();
-    expect(all.data.persistedHow).toContain("owner");
+    expect(all.data.persistedAll).not.toBeNull();
+    expect(all.data.persistedHow).toContain("테넌트를 고르면");
 
     const aliceOnly = await readAudit(`${AUDIT}?owner=${ALICE}&persisted=1`, adminCookie());
     expect(aliceOnly.data.persisted?.tenant).toBe(ALICE);
     expect(aliceOnly.data.persisted?.entries.map((entry) => entry.event)).toEqual(["slot.created"]);
+  });
+
+  it("관리자의 owner=all 은 전 테넌트 요약(persistedAll)을 준다(v0.2.12)", async () => {
+    await createSlot("alice");
+    await createSlot("bob");
+
+    const { status, data } = await readAudit(`${AUDIT}?persisted=1&owner=all`, adminCookie());
+
+    expect(status).toBe(200);
+    expect(data.persisted).toBeNull();
+    expect(data.persistedAll).toMatchObject({ available: true, truncated: false, readCap: 20 });
+    expect(data.persistedAll?.tenants.map((tenant) => tenant.tenant).sort()).toEqual([ALICE, BOB].sort());
+    expect(data.persistedAll?.tenants.every((tenant) => tenant.selfValid)).toBe(true);
+    expect(data.persistedAll?.tenants.every((tenant) => tenant.latest?.event === "slot.created")).toBe(true);
+    expect(data.persistedAllNote).toContain("최대 20건");
+    // uid·이메일·키 원문은 없다.
+    const serialized = JSON.stringify(data.persistedAll);
+    expect(serialized).not.toContain("u_alice");
+    expect(serialized).not.toContain("alice@example.com");
+  });
+
+  it("사용자는 persistedAll 을 받지 못한다(본인 테넌트만)", async () => {
+    await createSlot("alice");
+    await createSlot("bob");
+
+    const { data } = await readAudit(`${AUDIT}?persisted=1&owner=all`, userCookie("alice"));
+
+    expect(data.persistedAll).toBeNull();
+    expect(data.persisted?.tenant).toBe(ALICE);
+    expect(JSON.stringify(data)).not.toContain(BOB);
+  });
+
+  it("전 테넌트 뷰는 30초 캐시를 써서 repeat 호출에서 다시 읽지 않는다", async () => {
+    await createSlot("alice");
+
+    const first = await readAudit(`${AUDIT}?persisted=1&owner=all`, adminCookie());
+    const second = await readAudit(`${AUDIT}?persisted=1&owner=all`, adminCookie());
+    const fresh = await readAudit(`${AUDIT}?persisted=1&owner=all&fresh=1`, adminCookie());
+
+    expect(first.data.persistedAll?.cached).toBe(false);
+    expect(second.data.persistedAll?.cached).toBe(true);
+    expect(fresh.data.persistedAll?.cached).toBe(false);
   });
 
   it("사용자는 남의 테넌트 영속 기록에 닿지 못한다(403)", async () => {

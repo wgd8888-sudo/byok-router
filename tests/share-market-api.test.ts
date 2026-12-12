@@ -328,13 +328,13 @@ describe("market api", () => {
     // 등록(POST)이 캐시를 비우므로 첫 GET 은 저장소를 다시 읽는다.
     const first = await listingsGet(get("http://localhost/api/market/listings"));
     expect(first.status).toBe(200);
-    expect(first.headers.get("x-market-listings")).toBe("miss");
+    expect(first.headers.get("x-market-listings")).toBe("process; miss");
     const all = (await first.json()) as { listings: Array<{ name: string }>; total: number };
     expect(all.total).toBe(2);
 
     // 바로 다음 요청은 같은 목록을 메모리에서 돌려준다.
     const second = await listingsGet(get("http://localhost/api/market/listings"));
-    expect(second.headers.get("x-market-listings")).toMatch(/^hit/);
+    expect(second.headers.get("x-market-listings")).toMatch(/^process; hit/);
 
     const filtered = (await (
       await listingsGet(get("http://localhost/api/market/listings?category=ai"))
@@ -343,7 +343,7 @@ describe("market api", () => {
 
     // ?fresh=1 은 캐시를 건너뛰고 저장소를 다시 읽는다(글 쓴 직후 자기 변경 확인용).
     const fresh = await listingsGet(get("http://localhost/api/market/listings?fresh=1"));
-    expect(fresh.headers.get("x-market-listings")).toBe("miss");
+    expect(fresh.headers.get("x-market-listings")).toBe("process; miss");
   });
 
   it("남의 목록은 중지할 수 없다", async () => {

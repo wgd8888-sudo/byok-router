@@ -3,11 +3,15 @@ import { jsonOk } from "@/src/lib/http";
 import { authConfig } from "@/src/lib/auth";
 import {
   AUDIT_TRAIL,
+  AUDIT_TRAIL_CROSS_MAX_TENANTS,
+  AUDIT_TRAIL_CROSS_TTL_MS,
   AUDIT_TRAIL_LIMIT,
   AUDIT_TRAIL_MAX_WRITES_PER_HOUR,
   AUDIT_TRAIL_NOTE,
   PERSISTED_AUDIT_EVENTS,
 } from "@/src/lib/audit-trail";
+import { PUBLIC_LISTINGS_TTL_MS } from "@/src/lib/market";
+import { MARKET_LISTINGS_TAG, MARKET_SHARED_REVALIDATE_S } from "@/src/lib/market-shared";
 import { CATEGORY_META, CATEGORY_ORDER, PROVIDER_LIST } from "@/src/lib/providers";
 import { firestoreConfigured, firestoreCredentialMode, firestoreLastError } from "@/src/lib/repository";
 import { getRuntime } from "@/src/lib/runtime";
@@ -67,7 +71,23 @@ export async function GET(): Promise<Response> {
       keptPerTenant: AUDIT_TRAIL_LIMIT,
       maxWritesPerHour: AUDIT_TRAIL_MAX_WRITES_PER_HOUR,
       api: "/api/v1/audit?persisted=1",
+      crossTenant: {
+        api: "/api/v1/audit?persisted=1&owner=all",
+        maxTenants: AUDIT_TRAIL_CROSS_MAX_TENANTS,
+        ttlSeconds: Math.round(AUDIT_TRAIL_CROSS_TTL_MS / 1000),
+        requires: "admin session",
+      },
       note: AUDIT_TRAIL_NOTE,
+    },
+    /** 공개 마켓 목록 캐시 — 인스턴스 간(데이터 캐시) + 프로세스 폴백. */
+    marketCache: {
+      shared: "next data cache (unstable_cache)",
+      tag: MARKET_LISTINGS_TAG,
+      revalidateSeconds: MARKET_SHARED_REVALIDATE_S,
+      fallback: `process memory (${PUBLIC_LISTINGS_TTL_MS / 1000}s)`,
+      invalidation: "create/pause/delete → revalidateTag",
+      header: "X-Market-Listings: shared|process",
+      note: "응답의 Cache-Control 은 /api no-store 그대로입니다. 서버 내부 캐시만 인스턴스 간에 공유합니다.",
     },
     auth: {
       locked: auth.locked,
@@ -110,9 +130,9 @@ export async function GET(): Promise<Response> {
       tenantIsolation: "ownerId-scoped slot repository",
       sharing: "invite code + per-day cap + expiry + category scope",
       market:
-        "credits + free daily limit, no payment collection; in-app call console (/market); per-caller call history (no body/keys, clearable)",
+        "credits + free daily limit, no payment collection; in-app call console (/market); per-caller call history (no body/keys, clearable); public listings served from a cross-instance Next data cache (30s, tag-invalidated on create/pause/delete) with a per-process fallback",
       audit:
-        "hash chain with per-tenant actor labels (hashed, no uid); /api/v1/audit?owner=me|t_… — admin: all or one tenant, member: own tenant only; security events mirrored to auditTrail/{tenant label} (last 40, 120 writes/hour per instance) and returned with ?persisted=1",
+        "hash chain with per-tenant actor labels (hashed, no uid); /api/v1/audit?owner=me|t_… — admin: all or one tenant, member: own tenant only; security events mirrored to auditTrail/{tenant label} (last 40, 120 writes/hour per instance) and returned with ?persisted=1; admin ?persisted=1&owner=all returns a cross-tenant summary (max 20 docs read, 30s in-process cache)",
       sessions:
         "stateless HMAC user sessions + server-side revocation (userSessionMeta/{uid}.revokedBefore, 15s read cache): POST /api/auth/logout-all invalidates every earlier token and best-effort revokes Firebase IDP refresh tokens (Identity Toolkit accounts:update validSince) — router revocation always wins, idpRevoked/idpReason report the IDP outcome; the outcome is stored on the same userSessionMeta doc (idpRevoked/idpReason/idpCode/idpVersion, no uid or token) and surfaced as lastLogoutAll in /api/auth/session and /dashboard — also for a signature-valid revoked cookie (so the '세션 종료' screen shows when and whether the IDP was cut; no uid/email in the summary); admin sessions are cookie-clear only",
       counters:

@@ -24,6 +24,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 import { AddSlotForm } from "@/components/add-slot-form";
 import { LoginGate } from "@/components/login-gate";
+import { ProxyStatsPanel } from "@/components/proxy-stats-panel";
 import { formatNumber, formatPercent, providerName } from "@/components/provider-ui";
 import { Simulator } from "@/components/simulator";
 import { SlotCard } from "@/components/slot-card";
@@ -779,6 +780,9 @@ export function Dashboard() {
           )}
         </div>
       </section>
+
+      {/* 프록시 호출 요약 — 인스턴스·재시작과 무관하게 남는 일별 카운터 */}
+      <ProxyStatsPanel />
     </div>
   );
 }

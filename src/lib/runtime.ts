@@ -9,6 +9,12 @@ import { auditActorLabel } from "./audit";
 import { resolveMasterKey, type MasterKey } from "./crypto";
 import { createDemoTransport } from "./demo-transport";
 import { runProxy, type ProxyDeps } from "./proxy-service";
+import {
+  getProxyStatsRecorder,
+  proxyStatsEnabled,
+  recordProxyOutcome,
+  summarizeProxyException,
+} from "./proxy-stats";
 import { firestoreConfigured, getRepository, type SlotRepository } from "./repository";
 import { fetchTransport } from "./transport";
 import type { ProxyRequestInput, ProxyResult } from "./types";
@@ -72,7 +78,28 @@ export async function proxyWithRuntime(
     ownerLabel,
   };
 
-  return runProxy(input, deps);
+  // 호출 결과는 테넌트×날짜 요약(proxyStatsDaily)에 남긴다. **부가 정보**라 어떤 경우에도
+  // 프록시 결과를 바꾸지 않는다(기록 실패는 삼키고, 응답은 그대로 돌려준다).
+  const startedAt = Date.now();
+  let result: ProxyResult;
+  try {
+    result = await runProxy(input, deps);
+  } catch (error) {
+    if (actor && proxyStatsEnabled()) await recordProxyFailure(actor, input.providerId ?? null, Date.now() - startedAt);
+    throw error;
+  }
+
+  if (actor && proxyStatsEnabled()) await recordProxyOutcome(result, actor);
+  return result;
+}
+
+/** 예외로 끝난 호출도 "실패 1건"으로 남긴다(던지지 않는다). */
+async function recordProxyFailure(tenant: string, providerId: string | null, latencyMs: number): Promise<void> {
+  try {
+    await getProxyStatsRecorder().record(summarizeProxyException(tenant, providerId, latencyMs, Date.now()));
+  } catch {
+    // 통계는 부가 정보다.
+  }
 }
 
 export function storageLabel(repository: SlotRepository): "memory" | "firestore" {

@@ -12,6 +12,17 @@ import {
 } from "@/src/lib/audit-trail";
 import { PUBLIC_LISTINGS_TTL_MS } from "@/src/lib/market";
 import { MARKET_LISTINGS_TAG, MARKET_SHARED_REVALIDATE_S } from "@/src/lib/market-shared";
+import {
+  PROXY_STATS,
+  PROXY_STATS_FLUSH_EVENTS,
+  PROXY_STATS_FLUSH_INTERVAL_MS,
+  PROXY_STATS_MAX_DAYS,
+  PROXY_STATS_MAX_WRITES_PER_HOUR,
+  PROXY_STATS_NOTE,
+  PROXY_STATS_READ_CAP,
+  PROXY_STATS_TTL_MS,
+  proxyStatsEnabled,
+} from "@/src/lib/proxy-stats";
 import { CATEGORY_META, CATEGORY_ORDER, PROVIDER_LIST } from "@/src/lib/providers";
 import { firestoreConfigured, firestoreCredentialMode, firestoreLastError } from "@/src/lib/repository";
 import { getRuntime } from "@/src/lib/runtime";
@@ -89,6 +100,21 @@ export async function GET(): Promise<Response> {
       header: "X-Market-Listings: shared|process",
       note: "응답의 Cache-Control 은 /api no-store 그대로입니다. 서버 내부 캐시만 인스턴스 간에 공유합니다.",
     },
+    /** 프록시 호출 일일 요약 — 테넌트×날짜 문서, 버퍼링으로 쓰기를 묶는다. */
+    proxyStats: {
+      collection: PROXY_STATS,
+      enabled: proxyStatsEnabled(),
+      api: "/api/v1/proxy/stats?days=7",
+      flush: {
+        eventsPerFlush: PROXY_STATS_FLUSH_EVENTS,
+        intervalSeconds: Math.round(PROXY_STATS_FLUSH_INTERVAL_MS / 1000),
+        maxWritesPerHour: PROXY_STATS_MAX_WRITES_PER_HOUR,
+      },
+      maxDays: PROXY_STATS_MAX_DAYS,
+      readCap: PROXY_STATS_READ_CAP,
+      ttlSeconds: Math.round(PROXY_STATS_TTL_MS / 1000),
+      note: PROXY_STATS_NOTE,
+    },
     auth: {
       locked: auth.locked,
       mode: auth.locked ? "admin-session" : "open-demo",
@@ -137,6 +163,8 @@ export async function GET(): Promise<Response> {
         "stateless HMAC user sessions + server-side revocation (userSessionMeta/{uid}.revokedBefore, 15s read cache): POST /api/auth/logout-all invalidates every earlier token and best-effort revokes Firebase IDP refresh tokens (Identity Toolkit accounts:update validSince) — router revocation always wins, idpRevoked/idpReason report the IDP outcome; the outcome is stored on the same userSessionMeta doc (idpRevoked/idpReason/idpCode/idpVersion, no uid or token) and surfaced as lastLogoutAll in /api/auth/session and /dashboard — also for a signature-valid revoked cookie (so the '세션 종료' screen shows when and whether the IDP was cut; no uid/email in the summary); admin sessions are cookie-clear only",
       counters:
         "GET /api/health/counters?run=1 (admin session, explicit, 60s/20-per-hour, 3 writes/run): creates one test doc, increments it (updateMask + increment), reads it back and deletes it — fails with 503 if the counter transform is silently ignored",
+      proxyStats:
+        "proxy outcomes aggregated per tenant per UTC day into proxyStatsDaily/{t_…}_{YYYY-MM-DD} (calls/success/failed/blocked/attempts/fallbacks/latency totals, max latency monotonic) — buffered: one write per 8 calls or 60s, 240 writes/hour per instance, failures keep the buffer; GET /api/v1/proxy/stats reads the last 7 days (member: own tenant only, admin: all with a 60-doc read cap, 30s cache); no uid/email/keys/body/path stored",
     },
     providers: PROVIDER_LIST.map((provider) => ({
       id: provider.id,

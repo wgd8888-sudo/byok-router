@@ -1,10 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { GET as proxyStatsGet } from "@/app/api/v1/proxy/stats/route";
 import { POST as proxyPost } from "@/app/api/v1/proxy/route";
+import { POST as sharedProxyPost } from "@/app/api/v1/share/[code]/route";
+import { POST as invitesPost } from "@/app/api/share/invites/route";
+import { POST as redeemPost } from "@/app/api/share/redeem/route";
 import { POST as slotsPost } from "@/app/api/slots/route";
 import { auditActorLabel } from "@/src/lib/audit";
 import { SESSION_COOKIE, issueSession } from "@/src/lib/auth";
 import { getDocStore, resetDocStoreForTests } from "@/src/lib/doc-store";
+import {
+  PROXY_SHARE_STATS,
+  invalidateShareStatsCache,
+  shareStatsDocId,
+} from "@/src/lib/proxy-share-stats";
 import {
   PROXY_STATS,
   invalidateProxyStatsCache,
@@ -30,6 +38,7 @@ beforeEach(() => {
   resetRepositoryForTests();
   resetDocStoreForTests();
   resetProxyStatsForTests();
+  invalidateShareStatsCache();
 });
 
 afterEach(() => {
@@ -78,6 +87,17 @@ interface StatsResponse {
     ageMs: number;
   };
   flush: { eventsPerFlush: number; intervalSeconds: number; maxWritesPerHour: number; enabled: boolean };
+  shared: null | {
+    available: boolean;
+    tenant: string | null;
+    collection: string;
+    days: number;
+    rows: Array<{ dayKey: string; calls: number; success: number; callers: number }>;
+    totals: { calls: number; success: number; failed: number; callers: number; callersCapped: boolean };
+    read: { scanned: number; cached: boolean; ageMs: number };
+    note: string;
+  };
+  sharedNote: string | null;
   note: string;
 }
 
@@ -255,5 +275,118 @@ describe("프록시 호출 → 요약 기록(런타임 연결)", () => {
 
     const doc = await getDocStore().get(PROXY_STATS, proxyStatsDocId(ALICE, TODAY));
     expect(doc).toMatchObject({ tenant: ALICE, calls: 1, success: 0, failed: 0, blocked: 1 });
+  });
+});
+
+describe("공유 호출 소유자 통계(shared)", () => {
+  async function prepareShare(): Promise<{ code: string }> {
+    const owner = userCookie("alice");
+    await slotsPost(
+      post(
+        "http://localhost/api/slots",
+        { providerId: "openai", label: "공유 키", apiKey: "sk-share-1234567890abcdef" },
+        owner,
+      ),
+    );
+    const created = await invitesPost(
+      post(
+        "http://localhost/api/share/invites",
+        { label: "팀 공유", slotIds: "all", perDayCalls: 5, ttlDays: 7 },
+        owner,
+      ),
+    );
+    expect(created.status).toBe(201);
+    const { code } = (await created.json()) as { code: string };
+    const redeemed = await redeemPost(post("http://localhost/api/share/redeem", { code }, userCookie("bob")));
+    expect(redeemed.status).toBe(200);
+    return { code };
+  }
+
+  it("공유 호출이 소유자 문서에 남고 소유자 조회에 보인다", async () => {
+    const { code } = await prepareShare();
+    const called = await sharedProxyPost(
+      post(`http://localhost/api/v1/share/${code}`, { providerId: "openai", prompt: "hi" }, userCookie("bob")),
+      { params: Promise.resolve({ code }) },
+    );
+    expect(called.status).toBe(200);
+
+    const doc = await getDocStore().get(PROXY_SHARE_STATS, shareStatsDocId(ALICE, TODAY));
+    expect(doc).toMatchObject({ tenant: ALICE, dayKey: TODAY, calls: 1, success: 1, callers: 1 });
+    expect(doc?.callerKeys).toEqual([BOB]);
+    expect(JSON.stringify(doc)).not.toContain("u_alice");
+    expect(JSON.stringify(doc)).not.toContain("sk-share-1234567890abcdef");
+
+    // 실행자 쪽 요약도 그대로 남는다(컬렉션이 다르다).
+    expect(await getDocStore().get(PROXY_STATS, proxyStatsDocId(BOB, TODAY))).toMatchObject({ calls: 1 });
+    expect(await getDocStore().get(PROXY_STATS, proxyStatsDocId(ALICE, TODAY))).toBeNull();
+
+    const ownerView = (await (await proxyStatsGet(get(`${STATS}?fresh=1`, userCookie("alice")))).json()) as StatsResponse;
+    expect(ownerView.shared?.available).toBe(true);
+    expect(ownerView.shared?.collection).toBe(PROXY_SHARE_STATS);
+    expect(ownerView.shared?.totals).toMatchObject({ calls: 1, success: 1, callers: 1, callersCapped: false });
+    expect(ownerView.shared?.rows[0]).toMatchObject({ dayKey: TODAY, calls: 1, callers: 1 });
+    expect(ownerView.shared?.note).toContain("호출자 라벨");
+
+    // 호출자(bob)의 소유자 통계에는 남지 않는다.
+    const callerView = (await (await proxyStatsGet(get(`${STATS}?fresh=1`, userCookie("bob")))).json()) as StatsResponse;
+    expect(callerView.shared?.totals.calls).toBe(0);
+    expect(callerView.shared?.rows).toEqual([]);
+  });
+
+  it("공유 호출이 없으면 빈 요약을 준다", async () => {
+    const data = (await (await proxyStatsGet(get(STATS, userCookie("alice")))).json()) as StatsResponse;
+    expect(data.shared).not.toBeNull();
+    expect(data.shared?.available).toBe(true);
+    expect(data.shared?.rows).toEqual([]);
+    expect(data.shared?.read.scanned).toBe(7);
+    expect(data.sharedNote).toBeNull();
+  });
+
+  it("관리자 전체 뷰는 공유 통계를 읽지 않고, 테넌트 지정 시 그 테넌트 것을 준다", async () => {
+    await getDocStore().put(PROXY_SHARE_STATS, shareStatsDocId(ALICE, TODAY), {
+      tenant: ALICE,
+      dayKey: TODAY,
+      calls: 2,
+      success: 2,
+      callers: 1,
+      callerKeys: [BOB],
+      updatedAt: Date.now(),
+    });
+
+    const all = (await (await proxyStatsGet(get(`${STATS}?fresh=1`, adminCookie()))).json()) as StatsResponse;
+    expect(all.scope).toBe("all");
+    expect(all.shared).toBeNull();
+    expect(all.sharedNote).toContain("전체 뷰");
+
+    const one = (await (
+      await proxyStatsGet(get(`${STATS}?owner=${ALICE}&fresh=1`, adminCookie()))
+    ).json()) as StatsResponse;
+    expect(one.shared?.totals.calls).toBe(2);
+    expect(one.shared?.tenant).toBe(ALICE);
+  });
+
+  it("공유 통계도 30초 캐시를 쓴다", async () => {
+    await getDocStore().put(PROXY_SHARE_STATS, shareStatsDocId(ALICE, TODAY), {
+      tenant: ALICE,
+      dayKey: TODAY,
+      calls: 1,
+      callers: 1,
+      callerKeys: [BOB],
+    });
+    const first = (await (await proxyStatsGet(get(`${STATS}?fresh=1`, userCookie("alice")))).json()) as StatsResponse;
+    expect(first.shared?.totals.calls).toBe(1);
+
+    await getDocStore().put(PROXY_SHARE_STATS, shareStatsDocId(ALICE, TODAY), {
+      tenant: ALICE,
+      dayKey: TODAY,
+      calls: 9,
+      callers: 1,
+      callerKeys: [BOB],
+    });
+    const cached = (await (await proxyStatsGet(get(STATS, userCookie("alice")))).json()) as StatsResponse;
+    expect(cached.shared?.totals.calls).toBe(1);
+
+    const fresh = (await (await proxyStatsGet(get(`${STATS}?fresh=1`, userCookie("alice")))).json()) as StatsResponse;
+    expect(fresh.shared?.totals.calls).toBe(9);
   });
 });

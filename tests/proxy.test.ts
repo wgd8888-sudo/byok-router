@@ -422,3 +422,60 @@ describe("proxy — 429 reset header without remaining", () => {
     expect(result.trace[0].cooldownUntil).toBe(NOW + 1_000);
   });
 });
+
+describe("proxy — provider 하루 한도(Groq 무료)", () => {
+  async function groqRepository(): Promise<InMemorySlotRepository> {
+    const repository = new InMemorySlotRepository(KEK, { seed: false });
+    await repository.create({
+      providerId: "groq",
+      label: "Groq 무료 키",
+      apiKey: "gsk_test_1234567890abcdef",
+      monthlyQuota: 100,
+      tier: "personal",
+    });
+    return repository;
+  }
+
+  it("일일 한도 소진 429 는 다음 UTC 자정까지 쿨다운하고 트레이스에 알린다", async () => {
+    const repository = await groqRepository();
+    const transport: Transport = async () => ({
+      status: 429,
+      headers: {
+        "x-ratelimit-limit-requests": "100",
+        "x-ratelimit-remaining-requests": "0",
+        "x-ratelimit-reset-requests": "3h",
+        "retry-after": "120",
+      },
+      text: JSON.stringify({ error: { message: "Daily request limit reached" } }),
+    });
+
+    const result = await runProxy({ providerId: "groq" }, makeDeps(repository, transport));
+    const midnight = Date.UTC(2026, 11, 1);
+
+    expect(result.ok).toBe(false);
+    expect(result.trace[0].cooldownUntil).toBe(midnight);
+    expect(result.trace[0].note).toContain("일일 한도 소진");
+    const slot = await repository.get(result.trace[0].slotId);
+    expect(slot?.cooldownUntil).toBe(midnight);
+    expect(slot?.limits?.remainingRequests).toBe(0);
+    expectNoSecretLeak(result, ["gsk_test_1234567890abcdef"]);
+  });
+
+  it("분당 한도 429(짧은 리셋)는 일일 한도로 늘리지 않는다", async () => {
+    const repository = await groqRepository();
+    const transport: Transport = async () => ({
+      status: 429,
+      headers: {
+        "x-ratelimit-limit-requests": "100",
+        "x-ratelimit-remaining-requests": "87",
+        "x-ratelimit-reset-requests": "20s",
+        "retry-after": "20",
+      },
+      text: JSON.stringify({ error: { message: "Rate limit exceeded" } }),
+    });
+
+    const result = await runProxy({ providerId: "groq" }, makeDeps(repository, transport));
+    expect(result.trace[0].cooldownUntil).toBe(NOW + 20_000);
+    expect(result.trace[0].note).not.toContain("일일 한도 소진");
+  });
+});

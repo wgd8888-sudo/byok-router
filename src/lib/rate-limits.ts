@@ -27,6 +27,12 @@ export const MAX_RATE_LIMIT_WAIT_MS = 6 * 60 * 60_000;
 /** 이 값 이하로 남으면 "임박"으로 보고 후보 순위에서 뒤로 미룬다(요청 단위). */
 export const NEAR_LIMIT_REQUESTS = 1;
 
+/** 한도(창 크기)를 알 때 임박 기준으로 쓰는 비율. */
+export const NEAR_LIMIT_RATIO = 0.1;
+
+/** 비율 기준 임박값의 상한 — 한도가 아주 큰 창에서 너무 일찍 경고하지 않게. */
+export const NEAR_LIMIT_RATIO_CAP = 500;
+
 /** 토큰은 요청 1건이 수천 개를 쓰므로 2,000 이하를 임박으로 본다. */
 export const NEAR_LIMIT_TOKENS = 2_000;
 
@@ -242,6 +248,18 @@ export function parseRateLimitHeaders(
   };
 }
 
+/**
+ * 요청 임박 기준. 응답 헤더가 창 크기(`x-ratelimit-limit-requests`)를 알려 주면 그 10%(최대 500)로 넓힌다.
+ * Groq 무료처럼 하루 100회짜리 창에서는 잔여 10회부터 경고해야 의미가 있다.
+ */
+export function nearLimitRequestThreshold(limitRequests: number | null | undefined): number {
+  if (typeof limitRequests !== "number" || !Number.isFinite(limitRequests) || limitRequests <= 0) {
+    return NEAR_LIMIT_REQUESTS;
+  }
+  const proportional = Math.ceil(limitRequests * NEAR_LIMIT_RATIO);
+  return Math.max(NEAR_LIMIT_REQUESTS, Math.min(NEAR_LIMIT_RATIO_CAP, proportional));
+}
+
 export interface LimitVerdict {
   /** 이 슬롯은 지금 업스트림 한도가 0이라 선제적으로 피해야 한다. */
   exhausted: boolean;
@@ -303,7 +321,7 @@ export function limitVerdict(
 
   const nearLimit =
     !exhausted &&
-    ((remainingRequests !== null && remainingRequests <= NEAR_LIMIT_REQUESTS) ||
+    ((remainingRequests !== null && remainingRequests <= nearLimitRequestThreshold(limits.limitRequests)) ||
       (remainingTokens !== null && remainingTokens <= NEAR_LIMIT_TOKENS));
 
   return {

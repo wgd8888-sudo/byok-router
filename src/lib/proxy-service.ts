@@ -18,6 +18,7 @@ import {
   type MasterKey,
 } from "./crypto";
 import { getProvider, type ProviderDef } from "./providers";
+import { detectDailyQuotaExhaustion, providerFreeLimitProfile } from "./provider-limits";
 import { limitVerdict, parseRateLimitHeaders, retryWaitMs, type LimitVerdict } from "./rate-limits";
 import type { SlotRepository } from "./repository";
 import {
@@ -313,23 +314,37 @@ export async function runProxy(input: ProxyRequestInput, deps: ProxyDeps): Promi
       random,
       upstreamWaitMs: upstreamWait,
     });
+    // 하루 한도가 소진된 429(Groq 무료처럼 RPD 100)는 몇 분 뒤 다시 부르면 또 429 다.
+    // 확인된 무료 한도 프로필이 있는 provider 에 한해 다음 UTC 자정까지 쿨다운을 늘린다.
+    const dailyQuota = detectDailyQuotaExhaustion(
+      {
+        status: response.status,
+        remainingRequests: limits?.remainingRequests ?? null,
+        resetAt: limits?.resetAt ?? null,
+        now: now(),
+      },
+      providerFreeLimitProfile(provider.id),
+    );
+    const cooldownUntil = dailyQuota
+      ? Math.max(failed.cooldownUntil ?? 0, dailyQuota.resetAt)
+      : failed.cooldownUntil;
     await deps.repository.update(current.id, {
       consecutiveFailures: failed.consecutiveFailures,
-      cooldownUntil: failed.cooldownUntil,
+      cooldownUntil,
       lastStatus: failed.lastStatus,
       limits: limits ?? current.limits,
     });
 
-    if (limits && (verdict.exhausted || (failureClass === "retryable" && upstreamWait > 0))) {
+    if (limits && (verdict.exhausted || (failureClass === "retryable" && upstreamWait > 0) || dailyQuota)) {
       record({
         event: "proxy.ratelimit",
         slotId: current.id,
         providerId: provider.id,
         status: response.status,
         note:
-          `${verdict.exhausted ? "잔여 0" : "재시도 대기"} · ` +
+          `${dailyQuota ? "일일 한도 소진" : verdict.exhausted ? "잔여 0" : "재시도 대기"} · ` +
           `${Math.round(upstreamWait / 1_000)}초 · 쿨다운 ${Math.round(
-            ((failed.cooldownUntil ?? now()) - now()) / 1_000,
+            ((cooldownUntil ?? now()) - now()) / 1_000,
           )}초`,
       });
     }
@@ -350,13 +365,13 @@ export async function runProxy(input: ProxyRequestInput, deps: ProxyDeps): Promi
       tier: current.tier,
       status: response.status,
       latencyMs,
-      cooldownUntil: failed.cooldownUntil,
+      cooldownUntil,
       note:
         failureClass === "key"
           ? `${chosen.reason} · ${response.status} 키 오류 → 15분 쿨다운`
           : `${chosen.reason} · ${response.status} → 쿨다운 ${Math.round(
-              ((failed.cooldownUntil ?? now()) - now()) / 1000,
-            )}초${upstreamWaitNote(upstreamWait)}`,
+              ((cooldownUntil ?? now()) - now()) / 1000,
+            )}초${dailyQuota ? " · 일일 한도 소진(다음 UTC 자정 초기화)" : ""}${upstreamWaitNote(upstreamWait)}`,
     });
     lastFailure = { status: response.status, message: upstreamMessage };
 

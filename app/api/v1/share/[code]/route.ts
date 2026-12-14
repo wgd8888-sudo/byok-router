@@ -5,6 +5,8 @@ import { proxyWithRuntime } from "@/src/lib/runtime";
 import { requirePrincipal } from "@/src/lib/session-user";
 import { categoryAllowed, consumeShareUsage, hasGrant, inviteUsable, loadInviteByCode } from "@/src/lib/sharing";
 import { getProvider } from "@/src/lib/providers";
+import { recordShareProxyOutcome } from "@/src/lib/proxy-share-stats";
+import { proxyStatsEnabled } from "@/src/lib/proxy-stats";
 import type { ProviderId } from "@/src/lib/types";
 
 export const dynamic = "force-dynamic";
@@ -80,6 +82,16 @@ export async function POST(request: Request, context: RouteContext): Promise<Res
     },
     { ownerId: invite.ownerId, allowedSlotIds, actor: auditActorLabel(guard.principal.ownerId) },
   );
+
+  // 키 소유자 관점 요약(proxyShareStatsDaily)에도 남긴다 — "내 공유 키가 오늘 몇 번 쓰였나".
+  // 실행자 통계(proxyStatsDaily)와 컬렉션을 나눠 관리자 합계가 두 번 세지 않는다. 던지지 않는다.
+  if (proxyStatsEnabled()) {
+    await recordShareProxyOutcome({
+      ownerTenant: auditActorLabel(invite.ownerId),
+      callerTenant: auditActorLabel(guard.principal.ownerId),
+      result,
+    });
+  }
 
   return jsonOk(
     { ...result, share: { inviteId: invite.id, perDayCalls: invite.perDayCalls, usage } },

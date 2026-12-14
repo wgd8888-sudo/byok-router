@@ -87,10 +87,10 @@ export const PROVIDERS: Record<ProviderId, ProviderDef> = {
     allowedPathPrefixes: ["/openai/v1/chat/completions", "/openai/v1/models"],
     auth: "bearer",
     keyPrefixes: ["gsk_"],
-    defaultModel: "llama-3.3-70b-versatile",
+    defaultModel: "openai/gpt-oss-120b",
     defaultPath: "/openai/v1/chat/completions",
     docsUrl: "https://console.groq.com/docs",
-    summary: "초고속 추론 · llama 계열",
+    summary: "초고속 추론 · 무료 10 RPM·100 RPD(2026-12-14~)",
   },
   openrouter: {
     id: "openrouter",

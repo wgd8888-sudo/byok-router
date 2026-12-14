@@ -3,9 +3,12 @@ import {
   EXHAUSTED_FALLBACK_MS,
   LIMITS_FRESH_MS,
   MAX_RATE_LIMIT_WAIT_MS,
+  NEAR_LIMIT_RATIO_CAP,
+  NEAR_LIMIT_REQUESTS,
   NEAR_LIMIT_TOKENS,
   describeLimits,
   limitVerdict,
+  nearLimitRequestThreshold,
   parseCount,
   parseDurationMs,
   parseRateLimitHeaders,
@@ -245,6 +248,18 @@ describe("limitVerdict", () => {
     expect(limitVerdict(limits({ remainingTokens: NEAR_LIMIT_TOKENS }), NOW).nearLimit).toBe(true);
     expect(limitVerdict(limits({ remainingTokens: NEAR_LIMIT_TOKENS + 1 }), NOW).nearLimit).toBe(false);
     expect(limitVerdict(limits({ remainingRequests: 40 }), NOW).nearLimit).toBe(false);
+  });
+
+  it("한도 창을 알면 그 10%를 임박 기준으로 쓴다(Groq 무료 100 RPD → 잔여 10회)", () => {
+    expect(nearLimitRequestThreshold(100)).toBe(10);
+    expect(nearLimitRequestThreshold(1_000)).toBe(100);
+    expect(nearLimitRequestThreshold(100_000)).toBe(NEAR_LIMIT_RATIO_CAP);
+    expect(nearLimitRequestThreshold(null)).toBe(NEAR_LIMIT_REQUESTS);
+
+    expect(limitVerdict(limits({ remainingRequests: 10, limitRequests: 100 }), NOW).nearLimit).toBe(true);
+    expect(limitVerdict(limits({ remainingRequests: 11, limitRequests: 100 }), NOW).nearLimit).toBe(false);
+    // 한도를 모르는 응답은 종전대로 1회 이하만 임박이다.
+    expect(limitVerdict(limits({ remainingRequests: 10 }), NOW).nearLimit).toBe(false);
   });
 
   it("treats exhausted tokens as exhausted, but respects the token reset", () => {

@@ -1,6 +1,12 @@
 import { auditActorLabel, isAuditActorLabel } from "@/src/lib/audit";
 import { jsonError, jsonOk } from "@/src/lib/http";
 import {
+  PROXY_SHARE_STATS,
+  PROXY_SHARE_STATS_NOTE,
+  PROXY_SHARE_STATS_TTL_MS,
+  readShareProxyStats,
+} from "@/src/lib/proxy-share-stats";
+import {
   PROXY_STATS_FLUSH_EVENTS,
   PROXY_STATS_FLUSH_INTERVAL_MS,
   PROXY_STATS_MAX_DAYS,
@@ -66,6 +72,11 @@ export async function GET(request: Request): Promise<Response> {
 
   const view = await readProxyStats({ tenant: all ? null : tenant, all, days, fresh });
 
+  // 키 소유자 관점 공유 호출 요약. 전체(관리자) 뷰에서는 테넌트마다 읽어야 해서 읽지 않는다.
+  const shared = all
+    ? null
+    : await readShareProxyStats({ tenant, days, fresh });
+
   return jsonOk({
     scope: all ? "all" : tenant === selfActor ? "self" : "tenant",
     tenant: all ? null : tenant,
@@ -83,6 +94,27 @@ export async function GET(request: Request): Promise<Response> {
       ageMs: view.ageMs,
       ttlSeconds: Math.round(PROXY_STATS_TTL_MS / 1000),
     },
+    /** 내가 빌려준 키로 들어온 공유 호출(소유자 관점). 전체 뷰에서는 null. */
+    shared: shared
+      ? {
+          available: shared.available,
+          tenant: shared.tenant,
+          collection: PROXY_SHARE_STATS,
+          days: shared.days,
+          rows: shared.rows,
+          totals: shared.totals,
+          read: {
+            scanned: shared.scanned,
+            cached: shared.cached,
+            ageMs: shared.ageMs,
+            ttlSeconds: Math.round(PROXY_SHARE_STATS_TTL_MS / 1000),
+          },
+          note: PROXY_SHARE_STATS_NOTE,
+        }
+      : null,
+    sharedNote: all
+      ? "전체 뷰는 테넌트별 공유 통계를 읽지 않습니다(읽기 절약). 테넌트를 지정하거나 본인 계정으로 보면 나옵니다."
+      : null,
     flush: {
       collection: PROXY_STATS,
       enabled: proxyStatsEnabled(),

@@ -29,6 +29,42 @@ interface TenantSummary {
   updatedAt: number;
 }
 
+interface ShareStatsRow {
+  dayKey: string;
+  calls: number;
+  success: number;
+  failed: number;
+  blocked: number;
+  attempts: number;
+  fallbacks: number;
+  latencyMsAvg: number;
+  latencyMsMax: number;
+  lastCode: string | null;
+  lastProvider: string | null;
+  callers: number;
+  updatedAt: number;
+}
+
+interface SharedPayload {
+  available: boolean;
+  tenant: string | null;
+  collection: string;
+  days: number;
+  rows: ShareStatsRow[];
+  totals: {
+    calls: number;
+    success: number;
+    failed: number;
+    blocked: number;
+    attempts: number;
+    fallbacks: number;
+    callers: number;
+    callersCapped: boolean;
+  };
+  read: { scanned: number; cached: boolean; ageMs: number; ttlSeconds: number };
+  note: string;
+}
+
 interface StatsPayload {
   scope: "all" | "self" | "tenant";
   tenant: string | null;
@@ -53,6 +89,9 @@ interface StatsPayload {
     ageMs: number;
     ttlSeconds: number;
   };
+  /** 내가 빌려준 키로 들어온 공유 호출(소유자 관점). 전체 뷰는 null. */
+  shared: SharedPayload | null;
+  sharedNote: string | null;
   flush: {
     collection: string;
     enabled: boolean;
@@ -227,6 +266,71 @@ export function ProxyStatsPanel() {
             </table>
           </div>
         )}
+
+        {data && data.scope !== "all" ? (
+          <div className="mt-4 rounded-2xl border border-line bg-panel-2/50 px-3 py-3" data-testid="proxy-share-stats">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-[11px] font-medium">내 키로 들어온 공유 호출</p>
+              {data.shared && data.shared.totals.calls > 0 ? (
+                <span className="mono text-[10px] text-muted">
+                  호출 {data.shared.totals.calls} · 성공 {data.shared.totals.success} · 실패{" "}
+                  {data.shared.totals.failed} · 차단 {data.shared.totals.blocked} · 호출자{" "}
+                  {data.shared.totals.callers}
+                  {data.shared.totals.callersCapped ? "+" : ""}
+                </span>
+              ) : null}
+            </div>
+            {!data.shared || !data.shared.available ? (
+              <p className="mt-1 text-[10px] text-muted">공유 호출 요약을 읽지 못했습니다.</p>
+            ) : data.shared.rows.length === 0 ? (
+              <p className="mt-1 text-[10px] text-muted">
+                아직 내 공유 키로 들어온 호출이 없습니다. 초대 코드로 다른 사용자가 호출하면 날짜별로 쌓입니다.
+              </p>
+            ) : (
+              <div className="mt-2 overflow-x-auto">
+                <table className="w-full min-w-[560px] text-left text-[11px]" data-testid="proxy-share-stats-day-table">
+                  <thead className="text-[10px] uppercase tracking-wider text-muted">
+                    <tr>
+                      <th className="py-1.5 pr-3 font-medium">날짜</th>
+                      <th className="py-1.5 pr-3 font-medium">호출</th>
+                      <th className="py-1.5 pr-3 font-medium">성공/실패/차단</th>
+                      <th className="py-1.5 pr-3 font-medium">호출자</th>
+                      <th className="py-1.5 pr-3 font-medium">지연 평균/최대</th>
+                      <th className="py-1.5 font-medium">마지막</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {data.shared.rows.map((row) => (
+                      <tr className="border-t border-line/70" key={`share_${row.dayKey}`}>
+                        <td className="mono py-1.5 pr-3">{row.dayKey.slice(5)}</td>
+                        <td className="mono py-1.5 pr-3">{row.calls}</td>
+                        <td className="mono py-1.5 pr-3">
+                          <span className="text-accent">{row.success}</span>
+                          <span className="text-muted">/</span>
+                          <span className="text-warn">{row.failed}</span>
+                          <span className="text-muted">/</span>
+                          <span className="text-muted">{row.blocked}</span>
+                        </td>
+                        <td className="mono py-1.5 pr-3">{row.callers}</td>
+                        <td className="mono py-1.5 pr-3">
+                          {row.latencyMsAvg}ms / {row.latencyMsMax}ms
+                        </td>
+                        <td className="mono py-1.5 text-muted">
+                          {row.lastCode ?? row.lastProvider ?? "—"}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            <p className="mt-1.5 text-[10px] text-muted">
+              {data.shared?.note ??
+                "공유 호출은 키 소유자 기준으로 따로 셉니다. 실행자 통계와 합산하지 않습니다."}
+              {data.shared?.read.cached ? ` · ${Math.round(data.shared.read.ageMs / 1000)}초 전 결과` : ""}
+            </p>
+          </div>
+        ) : null}
 
         {data ? (
           <p className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px] leading-relaxed text-muted">

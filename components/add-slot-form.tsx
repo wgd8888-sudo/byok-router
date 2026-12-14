@@ -4,6 +4,7 @@ import { ChevronDown, KeyRound, Plus, ShieldCheck } from "lucide-react";
 import { useState } from "react";
 import type { FormEvent } from "react";
 import { PROVIDER_OPTIONS } from "@/components/provider-ui";
+import { describeFreeLimit, providerFreeLimitProfile } from "@/src/lib/provider-limits";
 
 interface AddSlotFormProps {
   onCreated: () => void;
@@ -40,6 +41,8 @@ export function AddSlotForm({ onCreated }: AddSlotFormProps) {
   function update<K extends keyof FormState>(key: K, value: FormState[K]) {
     setForm((current) => ({ ...current, [key]: value }));
   }
+
+  const freeLimit = providerFreeLimitProfile(form.providerId);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -106,6 +109,21 @@ export function AddSlotForm({ onCreated }: AddSlotFormProps) {
               </option>
             ))}
           </select>
+          {freeLimit ? (
+            <span className="block text-[10px] leading-relaxed text-muted" data-testid="provider-free-limit">
+              {freeLimit.effectiveFrom}부터 {describeFreeLimit(freeLimit)} ·{" "}
+              <a
+                className="underline decoration-dotted underline-offset-2"
+                href={freeLimit.docsUrl}
+                rel="noreferrer"
+                target="_blank"
+              >
+                공식 한도
+              </a>
+              <br />
+              {freeLimit.note}
+            </span>
+          ) : null}
         </label>
 
         <label className="block space-y-1.5">

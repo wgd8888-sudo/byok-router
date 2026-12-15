@@ -25,7 +25,13 @@ import {
 } from "@/src/lib/proxy-stats";
 import {
   PROXY_SHARE_STATS,
+  PROXY_SHARE_STATS_ALL_READ_CAP,
   PROXY_SHARE_STATS_CALLER_CAP,
+  PROXY_SHARE_STATS_FLUSH_EVENTS,
+  PROXY_SHARE_STATS_FLUSH_INTERVAL_MS,
+  PROXY_SHARE_STATS_MAX_BUCKETS,
+  PROXY_SHARE_STATS_MAX_PENDING,
+  PROXY_SHARE_STATS_MAX_WRITES_PER_HOUR,
   PROXY_SHARE_STATS_NOTE,
   PROXY_SHARE_STATS_TTL_MS,
 } from "@/src/lib/proxy-share-stats";
@@ -126,7 +132,25 @@ export async function GET(): Promise<Response> {
         api: "/api/v1/proxy/stats?days=7 (shared)",
         callerCap: PROXY_SHARE_STATS_CALLER_CAP,
         ttlSeconds: Math.round(PROXY_SHARE_STATS_TTL_MS / 1000),
-        writes: "공유 호출 1회당 1쓰기(버퍼 없음)",
+        flush: {
+          eventsPerFlush: PROXY_SHARE_STATS_FLUSH_EVENTS,
+          intervalSeconds: Math.round(PROXY_SHARE_STATS_FLUSH_INTERVAL_MS / 1000),
+          maxWritesPerHour: PROXY_SHARE_STATS_MAX_WRITES_PER_HOUR,
+          maxBuckets: PROXY_SHARE_STATS_MAX_BUCKETS,
+          maxPendingEvents: PROXY_SHARE_STATS_MAX_PENDING,
+        },
+        writes:
+          `공유 호출도 ${PROXY_SHARE_STATS_FLUSH_EVENTS}건 또는 ` +
+          `${PROXY_SHARE_STATS_FLUSH_INTERVAL_MS / 1000}초마다 1쓰기(인스턴스당 시간 ` +
+          `${PROXY_SHARE_STATS_MAX_WRITES_PER_HOUR}회 상한, 실패 시 델타 유지)`,
+        /** 관리자 전체 뷰 — 컬렉션 상한 읽기. */
+        allView: {
+          api: "/api/v1/proxy/stats?owner=all (shared)",
+          readCap: PROXY_SHARE_STATS_ALL_READ_CAP,
+          ttlSeconds: Math.round(PROXY_SHARE_STATS_TTL_MS / 1000),
+          truncated: true,
+          scope: "admin only (member: own tenant)",
+        },
         note: PROXY_SHARE_STATS_NOTE,
       },
       note: PROXY_STATS_NOTE,
@@ -189,7 +213,7 @@ export async function GET(): Promise<Response> {
       counters:
         "GET /api/health/counters?run=1 (admin session, explicit, 60s/20-per-hour, 3 writes/run): creates one test doc, increments it (updateMask + increment), reads it back and deletes it — fails with 503 if the counter transform is silently ignored",
       proxyStats:
-        "proxy outcomes aggregated per tenant per UTC day into proxyStatsDaily/{t_…}_{YYYY-MM-DD} (calls/success/failed/blocked/attempts/fallbacks/latency totals, max latency monotonic) — buffered: one write per 8 calls or 60s, 240 writes/hour per instance, failures keep the buffer; GET /api/v1/proxy/stats reads the last 7 days (member: own tenant only, admin: all with a 60-doc read cap, 30s cache); no uid/email/keys/body/path stored; share calls are also counted for the key owner in proxyShareStatsDaily (one write per share call, distinct caller labels capped at 50) and returned as `shared` in the same API",
+        "proxy outcomes aggregated per tenant per UTC day into proxyStatsDaily/{t_…}_{YYYY-MM-DD} (calls/success/failed/blocked/attempts/fallbacks/latency totals, max latency monotonic) — buffered: one write per 8 calls or 60s, 240 writes/hour per instance, failures keep the buffer; GET /api/v1/proxy/stats reads the last 7 days (member: own tenant only, admin: all with a 60-doc read cap, 30s cache); no uid/email/keys/body/path stored; share calls are counted for the key owner in proxyShareStatsDaily with the same buffering rules (8 calls or 60s, 240 writes/hour, distinct caller labels capped at 50) and returned as `shared` — admin ?owner=all reads the collection up to 60 docs and summarises per owner tenant (truncated flag, 30s cache)",
       providerLimits:
         "declared free-tier limits for providers whose values changed (Groq: 10 RPM / 100 RPD per model, org-scoped, effective 2026-12-14) — used for UI notes and to extend a 429 cooldown to the next UTC midnight when a daily quota looks exhausted; response headers stay the primary signal",
     },

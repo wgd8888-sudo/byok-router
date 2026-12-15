@@ -11,6 +11,7 @@ import { getDocStore, resetDocStoreForTests } from "@/src/lib/doc-store";
 import {
   PROXY_SHARE_STATS,
   invalidateShareStatsCache,
+  resetShareStatsForTests,
   shareStatsDocId,
 } from "@/src/lib/proxy-share-stats";
 import {
@@ -38,6 +39,7 @@ beforeEach(() => {
   resetRepositoryForTests();
   resetDocStoreForTests();
   resetProxyStatsForTests();
+  resetShareStatsForTests();
   invalidateShareStatsCache();
 });
 
@@ -88,13 +90,25 @@ interface StatsResponse {
   };
   flush: { eventsPerFlush: number; intervalSeconds: number; maxWritesPerHour: number; enabled: boolean };
   shared: null | {
+    scope: "all" | "tenant";
     available: boolean;
     tenant: string | null;
     collection: string;
     days: number;
     rows: Array<{ dayKey: string; calls: number; success: number; callers: number }>;
+    tenants: Array<{
+      tenant: string;
+      calls: number;
+      success: number;
+      failed: number;
+      blocked: number;
+      days: number;
+      callers: number;
+      callersCapped: boolean;
+      latencyMsMax: number;
+    }> | null;
     totals: { calls: number; success: number; failed: number; callers: number; callersCapped: boolean };
-    read: { scanned: number; cached: boolean; ageMs: number };
+    read: { scanned: number; truncated: boolean; readCap: number; cached: boolean; ageMs: number };
     note: string;
   };
   sharedNote: string | null;
@@ -342,7 +356,7 @@ describe("공유 호출 소유자 통계(shared)", () => {
     expect(data.sharedNote).toBeNull();
   });
 
-  it("관리자 전체 뷰는 공유 통계를 읽지 않고, 테넌트 지정 시 그 테넌트 것을 준다", async () => {
+  it("관리자 전체 뷰는 소유 테넌트별 표를 주고, 테넌트 지정 시 그 테넌트 것을 준다", async () => {
     await getDocStore().put(PROXY_SHARE_STATS, shareStatsDocId(ALICE, TODAY), {
       tenant: ALICE,
       dayKey: TODAY,
@@ -352,17 +366,97 @@ describe("공유 호출 소유자 통계(shared)", () => {
       callerKeys: [BOB],
       updatedAt: Date.now(),
     });
+    await getDocStore().put(PROXY_SHARE_STATS, shareStatsDocId(BOB, TODAY), {
+      tenant: BOB,
+      dayKey: TODAY,
+      calls: 1,
+      success: 0,
+      blocked: 1,
+      callers: 1,
+      callerKeys: [ALICE],
+      updatedAt: Date.now(),
+    });
 
     const all = (await (await proxyStatsGet(get(`${STATS}?fresh=1`, adminCookie()))).json()) as StatsResponse;
     expect(all.scope).toBe("all");
-    expect(all.shared).toBeNull();
+    expect(all.shared?.scope).toBe("all");
+    expect(all.shared?.tenant).toBeNull();
+    expect(all.shared?.tenants?.map((tenant) => [tenant.tenant, tenant.calls])).toEqual([
+      [ALICE, 2],
+      [BOB, 1],
+    ]);
+    expect(all.shared?.totals).toMatchObject({ calls: 3, success: 2, blocked: 1, callers: 2 });
+    expect(all.shared?.read.truncated).toBe(false);
+    expect(all.shared?.read.readCap).toBe(60);
     expect(all.sharedNote).toContain("전체 뷰");
 
     const one = (await (
       await proxyStatsGet(get(`${STATS}?owner=${ALICE}&fresh=1`, adminCookie()))
     ).json()) as StatsResponse;
+    expect(one.shared?.scope).toBe("tenant");
     expect(one.shared?.totals.calls).toBe(2);
     expect(one.shared?.tenant).toBe(ALICE);
+    expect(one.shared?.tenants).toBeNull();
+
+    // 전체 뷰 응답에도 uid·이메일 원문은 없다.
+    const serialized = JSON.stringify(all);
+    expect(serialized).not.toContain("u_alice");
+    expect(serialized).not.toContain("alice@example.com");
+  });
+
+  it("회원은 owner=all 을 보내도 본인 소유자 통계만 본다", async () => {
+    await getDocStore().put(PROXY_SHARE_STATS, shareStatsDocId(ALICE, TODAY), {
+      tenant: ALICE,
+      dayKey: TODAY,
+      calls: 2,
+      success: 2,
+      callers: 1,
+      callerKeys: [BOB],
+    });
+    await getDocStore().put(PROXY_SHARE_STATS, shareStatsDocId(BOB, TODAY), {
+      tenant: BOB,
+      dayKey: TODAY,
+      calls: 7,
+      callers: 1,
+      callerKeys: [ALICE],
+    });
+
+    const mine = (await (
+      await proxyStatsGet(get(`${STATS}?owner=all&fresh=1`, userCookie("alice")))
+    ).json()) as StatsResponse;
+    expect(mine.scope).toBe("self");
+    expect(mine.shared?.scope).toBe("tenant");
+    expect(mine.shared?.tenant).toBe(ALICE);
+    expect(mine.shared?.totals.calls).toBe(2);
+    expect(mine.shared?.tenants).toBeNull();
+  });
+
+  it("관리자 전체 뷰 공유 통계도 30초 캐시를 쓴다", async () => {
+    await getDocStore().put(PROXY_SHARE_STATS, shareStatsDocId(ALICE, TODAY), {
+      tenant: ALICE,
+      dayKey: TODAY,
+      calls: 1,
+      callers: 1,
+      callerKeys: [BOB],
+    });
+    const first = (await (await proxyStatsGet(get(`${STATS}?fresh=1`, adminCookie()))).json()) as StatsResponse;
+    expect(first.shared?.totals.calls).toBe(1);
+
+    await getDocStore().put(PROXY_SHARE_STATS, shareStatsDocId(BOB, TODAY), {
+      tenant: BOB,
+      dayKey: TODAY,
+      calls: 5,
+      callers: 1,
+      callerKeys: [ALICE],
+    });
+    const cached = (await (await proxyStatsGet(get(STATS, adminCookie()))).json()) as StatsResponse;
+    expect(cached.shared?.read.cached).toBe(true);
+    expect(cached.shared?.totals.calls).toBe(1);
+
+    const fresh = (await (
+      await proxyStatsGet(get(`${STATS}?fresh=1`, adminCookie()))
+    ).json()) as StatsResponse;
+    expect(fresh.shared?.totals.calls).toBe(6);
   });
 
   it("공유 통계도 30초 캐시를 쓴다", async () => {

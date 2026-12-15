@@ -85,6 +85,7 @@ export async function POST(request: Request, context: RouteContext): Promise<Res
 
   // 키 소유자 관점 요약(proxyShareStatsDaily)에도 남긴다 — "내 공유 키가 오늘 몇 번 쓰였나".
   // 실행자 통계(proxyStatsDaily)와 컬렉션을 나눠 관리자 합계가 두 번 세지 않는다. 던지지 않는다.
+  // v0.2.15부터는 응답을 붙잡지 않도록 버퍼링한다(8건 또는 60초마다 1쓰기, 첫 호출은 즉시).
   if (proxyStatsEnabled()) {
     await recordShareProxyOutcome({
       ownerTenant: auditActorLabel(invite.ownerId),

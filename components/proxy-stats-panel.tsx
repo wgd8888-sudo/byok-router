@@ -45,12 +45,30 @@ interface ShareStatsRow {
   updatedAt: number;
 }
 
+interface ShareTenantSummary {
+  tenant: string;
+  calls: number;
+  success: number;
+  failed: number;
+  blocked: number;
+  days: number;
+  callers: number;
+  callersCapped: boolean;
+  latencyMsAvg: number;
+  latencyMsMax: number;
+  lastCode: string | null;
+  updatedAt: number;
+}
+
 interface SharedPayload {
+  /** 전체(관리자)면 소유 테넌트별 표, 아니면 한 테넌트의 날짜별 표. */
+  scope: "all" | "tenant";
   available: boolean;
   tenant: string | null;
   collection: string;
   days: number;
   rows: ShareStatsRow[];
+  tenants: ShareTenantSummary[] | null;
   totals: {
     calls: number;
     success: number;
@@ -61,7 +79,14 @@ interface SharedPayload {
     callers: number;
     callersCapped: boolean;
   };
-  read: { scanned: number; cached: boolean; ageMs: number; ttlSeconds: number };
+  read: {
+    scanned: number;
+    truncated: boolean;
+    readCap: number;
+    cached: boolean;
+    ageMs: number;
+    ttlSeconds: number;
+  };
   note: string;
 }
 
@@ -99,6 +124,7 @@ interface StatsPayload {
     intervalSeconds: number;
     maxWritesPerHour: number;
     readCap: number;
+    sharedReadCap?: number;
   };
   note: string;
 }
@@ -267,11 +293,13 @@ export function ProxyStatsPanel() {
           </div>
         )}
 
-        {data && data.scope !== "all" ? (
+        {data && data.shared ? (
           <div className="mt-4 rounded-2xl border border-line bg-panel-2/50 px-3 py-3" data-testid="proxy-share-stats">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="text-[11px] font-medium">내 키로 들어온 공유 호출</p>
-              {data.shared && data.shared.totals.calls > 0 ? (
+              <p className="text-[11px] font-medium">
+                {data.shared.scope === "all" ? "공유 호출 (소유 테넌트별)" : "내 키로 들어온 공유 호출"}
+              </p>
+              {data.shared.totals.calls > 0 ? (
                 <span className="mono text-[10px] text-muted">
                   호출 {data.shared.totals.calls} · 성공 {data.shared.totals.success} · 실패{" "}
                   {data.shared.totals.failed} · 차단 {data.shared.totals.blocked} · 호출자{" "}
@@ -280,8 +308,54 @@ export function ProxyStatsPanel() {
                 </span>
               ) : null}
             </div>
-            {!data.shared || !data.shared.available ? (
+            {!data.shared.available ? (
               <p className="mt-1 text-[10px] text-muted">공유 호출 요약을 읽지 못했습니다.</p>
+            ) : data.shared.scope === "all" ? (
+              (data.shared.tenants ?? []).length === 0 ? (
+                <p className="mt-1 text-[10px] text-muted">
+                  아직 소유자 기준 공유 호출 기록이 없습니다. 초대 코드로 호출이 들어오면 소유 테넌트별로 쌓입니다.
+                </p>
+              ) : (
+                <div className="mt-2 overflow-x-auto">
+                  <table className="w-full min-w-[680px] text-left text-[11px]" data-testid="proxy-share-tenant-table">
+                    <thead className="text-[10px] uppercase tracking-wider text-muted">
+                      <tr>
+                        <th className="py-1.5 pr-3 font-medium">소유 테넌트</th>
+                        <th className="py-1.5 pr-3 font-medium">호출</th>
+                        <th className="py-1.5 pr-3 font-medium">성공/실패/차단</th>
+                        <th className="py-1.5 pr-3 font-medium">호출자</th>
+                        <th className="py-1.5 pr-3 font-medium">지연 평균/최대</th>
+                        <th className="py-1.5 pr-3 font-medium">기록일</th>
+                        <th className="py-1.5 font-medium">갱신</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(data.shared.tenants ?? []).map((tenant) => (
+                        <tr className="border-t border-line/70" key={`share_${tenant.tenant}`}>
+                          <td className="mono py-1.5 pr-3">{tenant.tenant}</td>
+                          <td className="mono py-1.5 pr-3">{tenant.calls}</td>
+                          <td className="mono py-1.5 pr-3">
+                            <span className="text-accent">{tenant.success}</span>
+                            <span className="text-muted">/</span>
+                            <span className="text-warn">{tenant.failed}</span>
+                            <span className="text-muted">/</span>
+                            <span className="text-muted">{tenant.blocked}</span>
+                          </td>
+                          <td className="mono py-1.5 pr-3">
+                            {tenant.callers}
+                            {tenant.callersCapped ? "+" : ""}
+                          </td>
+                          <td className="mono py-1.5 pr-3">
+                            {tenant.latencyMsAvg}ms / {tenant.latencyMsMax}ms
+                          </td>
+                          <td className="mono py-1.5 pr-3 text-muted">{tenant.days}일</td>
+                          <td className="mono py-1.5 text-muted">{stamp(tenant.updatedAt)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )
             ) : data.shared.rows.length === 0 ? (
               <p className="mt-1 text-[10px] text-muted">
                 아직 내 공유 키로 들어온 호출이 없습니다. 초대 코드로 다른 사용자가 호출하면 날짜별로 쌓입니다.
@@ -325,9 +399,9 @@ export function ProxyStatsPanel() {
               </div>
             )}
             <p className="mt-1.5 text-[10px] text-muted">
-              {data.shared?.note ??
-                "공유 호출은 키 소유자 기준으로 따로 셉니다. 실행자 통계와 합산하지 않습니다."}
-              {data.shared?.read.cached ? ` · ${Math.round(data.shared.read.ageMs / 1000)}초 전 결과` : ""}
+              {data.shared.note}
+              {data.shared.read.cached ? ` · ${Math.round(data.shared.read.ageMs / 1000)}초 전 결과` : ""}
+              {data.shared.read.truncated ? " · 읽기 상한 도달(일부 테넌트가 빠질 수 있음)" : ""}
             </p>
           </div>
         ) : null}

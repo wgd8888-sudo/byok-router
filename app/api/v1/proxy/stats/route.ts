@@ -2,9 +2,12 @@ import { auditActorLabel, isAuditActorLabel } from "@/src/lib/audit";
 import { jsonError, jsonOk } from "@/src/lib/http";
 import {
   PROXY_SHARE_STATS,
+  PROXY_SHARE_STATS_ALL_NOTE,
+  PROXY_SHARE_STATS_ALL_READ_CAP,
   PROXY_SHARE_STATS_NOTE,
   PROXY_SHARE_STATS_TTL_MS,
   readShareProxyStats,
+  readShareProxyStatsAll,
 } from "@/src/lib/proxy-share-stats";
 import {
   PROXY_STATS_FLUSH_EVENTS,
@@ -22,6 +25,8 @@ import { requirePrincipal } from "@/src/lib/session-user";
 
 export const dynamic = "force-dynamic";
 
+const SHARED_TTL_SECONDS = Math.round(PROXY_SHARE_STATS_TTL_MS / 1000);
+
 /**
  * GET /api/v1/proxy/stats?days=7&owner=me|all|t_…&fresh=1
  *
@@ -31,6 +36,11 @@ export const dynamic = "force-dynamic";
  *  - 관리자: 전체(기본) 또는 `owner=` 로 특정 테넌트.
  *  - 읽기 비용: 단일 테넌트는 최근 N일 문서 N건만, 전체는 컬렉션 상한(60건)까지만 읽는다.
  *    결과는 인스턴스에 30초 담아 둔다(`fresh=1` 로 우회).
+ *
+ * `shared` — **키 소유자 관점** 공유 호출 요약(`proxyShareStatsDaily`).
+ *  - 회원·테넌트 지정: 최근 N일 소유자 문서만(정확히 N건).
+ *  - 관리자 전체 뷰: 컬렉션을 상한(60건)까지 읽어 **소유 테넌트별 표**로 요약한다(v0.2.15).
+ *    상한을 넘으면 `read.truncated: true`.
  *
  * 저장된 값에는 uid·이메일·키·본문·경로가 없다(테넌트 라벨·건수·지연·오류 코드만).
  */
@@ -72,10 +82,51 @@ export async function GET(request: Request): Promise<Response> {
 
   const view = await readProxyStats({ tenant: all ? null : tenant, all, days, fresh });
 
-  // 키 소유자 관점 공유 호출 요약. 전체(관리자) 뷰에서는 테넌트마다 읽어야 해서 읽지 않는다.
-  const shared = all
-    ? null
-    : await readShareProxyStats({ tenant, days, fresh });
+  // 키 소유자 관점 공유 호출 요약.
+  //  - 회원·테넌트 지정: 소유자 문서 N건만 읽는다.
+  //  - 관리자 전체 뷰: 컬렉션을 상한까지 읽어 테넌트별로 요약한다(v0.2.15).
+  const sharedAll = all ? await readShareProxyStatsAll({ days, fresh }) : null;
+  const sharedTenant = all ? null : await readShareProxyStats({ tenant, days, fresh });
+
+  const sharedPayload = sharedAll
+    ? {
+        scope: "all" as const,
+        available: sharedAll.available,
+        tenant: null,
+        collection: PROXY_SHARE_STATS,
+        days: sharedAll.days,
+        rows: [],
+        tenants: sharedAll.tenants,
+        totals: sharedAll.totals,
+        read: {
+          scanned: sharedAll.scanned,
+          truncated: sharedAll.truncated,
+          readCap: sharedAll.readCap,
+          cached: sharedAll.cached,
+          ageMs: sharedAll.ageMs,
+          ttlSeconds: SHARED_TTL_SECONDS,
+        },
+        note: PROXY_SHARE_STATS_ALL_NOTE,
+      }
+    : {
+        scope: "tenant" as const,
+        available: sharedTenant?.available ?? false,
+        tenant: sharedTenant?.tenant ?? tenant,
+        collection: PROXY_SHARE_STATS,
+        days: sharedTenant?.days ?? days,
+        rows: sharedTenant?.rows ?? [],
+        tenants: null,
+        totals: sharedTenant?.totals ?? { calls: 0, success: 0, failed: 0, blocked: 0, attempts: 0, fallbacks: 0, callers: 0, callersCapped: false },
+        read: {
+          scanned: sharedTenant?.scanned ?? 0,
+          truncated: sharedTenant?.truncated ?? false,
+          readCap: sharedTenant?.readCap ?? days,
+          cached: sharedTenant?.cached ?? false,
+          ageMs: sharedTenant?.ageMs ?? 0,
+          ttlSeconds: SHARED_TTL_SECONDS,
+        },
+        note: PROXY_SHARE_STATS_NOTE,
+      };
 
   return jsonOk({
     scope: all ? "all" : tenant === selfActor ? "self" : "tenant",
@@ -94,27 +145,9 @@ export async function GET(request: Request): Promise<Response> {
       ageMs: view.ageMs,
       ttlSeconds: Math.round(PROXY_STATS_TTL_MS / 1000),
     },
-    /** 내가 빌려준 키로 들어온 공유 호출(소유자 관점). 전체 뷰에서는 null. */
-    shared: shared
-      ? {
-          available: shared.available,
-          tenant: shared.tenant,
-          collection: PROXY_SHARE_STATS,
-          days: shared.days,
-          rows: shared.rows,
-          totals: shared.totals,
-          read: {
-            scanned: shared.scanned,
-            cached: shared.cached,
-            ageMs: shared.ageMs,
-            ttlSeconds: Math.round(PROXY_SHARE_STATS_TTL_MS / 1000),
-          },
-          note: PROXY_SHARE_STATS_NOTE,
-        }
-      : null,
-    sharedNote: all
-      ? "전체 뷰는 테넌트별 공유 통계를 읽지 않습니다(읽기 절약). 테넌트를 지정하거나 본인 계정으로 보면 나옵니다."
-      : null,
+    /** 키 소유자 관점 공유 호출. 전체 뷰에서는 테넌트별 표. */
+    shared: sharedPayload,
+    sharedNote: all ? PROXY_SHARE_STATS_ALL_NOTE : null,
     flush: {
       collection: PROXY_STATS,
       enabled: proxyStatsEnabled(),
@@ -122,6 +155,7 @@ export async function GET(request: Request): Promise<Response> {
       intervalSeconds: Math.round(PROXY_STATS_FLUSH_INTERVAL_MS / 1000),
       maxWritesPerHour: PROXY_STATS_MAX_WRITES_PER_HOUR,
       readCap: PROXY_STATS_READ_CAP,
+      sharedReadCap: PROXY_SHARE_STATS_ALL_READ_CAP,
     },
     note:
       view.available

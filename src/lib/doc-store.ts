@@ -39,13 +39,22 @@ export interface AtomicOptions {
   maxAttempts?: number;
 }
 
+export interface DocStoreListOptions {
+  /**
+   * 이 필드 값 오름차순으로 정렬해 돌려준다(보관 정리처럼 "오래된 것부터" 볼 때).
+   * 값이 없는 문서는 뒤로 보낸다. 저장소가 정렬을 지원하지 않으면 구현이 던질 수 있고,
+   * 호출자는 정렬 없는 조회로 폴백해야 한다.
+   */
+  orderBy?: string;
+}
+
 export interface DocStore {
   readonly kind: "memory" | "firestore";
   get(collection: string, id: string): Promise<Record<string, unknown> | null>;
   put(collection: string, id: string, data: Record<string, unknown>): Promise<void>;
   patch(collection: string, id: string, partial: Record<string, unknown>): Promise<Record<string, unknown>>;
   delete(collection: string, id: string): Promise<boolean>;
-  list(collection: string, limit?: number): Promise<DocRecord[]>;
+  list(collection: string, limit?: number, options?: DocStoreListOptions): Promise<DocRecord[]>;
   /**
    * 읽고-판단하고-더하기를 한 번에 처리한다(동시 호출 안전).
    * 인메모리는 끼어들기 없는 한 구간에서, Firestore 는 `commit` 트랜잭션 + `increment` 변환 +
@@ -118,10 +127,23 @@ export class MemoryDocStore implements DocStore {
     this.root.clear();
   }
 
-  async list(collection: string, limit = 200): Promise<DocRecord[]> {
-    return [...this.collection(collection).entries()]
-      .slice(0, limit)
-      .map(([id, data]) => ({ id, data: { ...data } }));
+  async list(collection: string, limit = 200, options: DocStoreListOptions = {}): Promise<DocRecord[]> {
+    const entries = [...this.collection(collection).entries()];
+    if (options.orderBy) {
+      const field = options.orderBy;
+      entries.sort((a, b) => {
+        const left = a[1][field];
+        const right = b[1][field];
+        const leftMissing = typeof left !== "string" && typeof left !== "number";
+        const rightMissing = typeof right !== "string" && typeof right !== "number";
+        if (leftMissing && rightMissing) return a[0].localeCompare(b[0]);
+        if (leftMissing) return 1;
+        if (rightMissing) return -1;
+        if (left === right) return a[0].localeCompare(b[0]);
+        return left < right ? -1 : 1;
+      });
+    }
+    return entries.slice(0, limit).map(([id, data]) => ({ id, data: { ...data } }));
   }
 
   async atomicIncrement(
@@ -265,9 +287,12 @@ export class FirestoreDocStore implements DocStore {
     return true;
   }
 
-  async list(collection: string, limit = 200): Promise<DocRecord[]> {
+  async list(collection: string, limit = 200, options: DocStoreListOptions = {}): Promise<DocRecord[]> {
     const url = new URL(this.endpoint(collection));
     url.searchParams.set("pageSize", String(Math.min(Math.max(limit, 1), 500)));
+    // 필드 정렬(예: dayKey)은 REST `documents.list` 의 orderBy 로 그대로 넘긴다.
+    // 지원되지 않는 환경이면 오류가 나고, 호출자가 정렬 없는 조회로 폴백한다.
+    if (options.orderBy) url.searchParams.set("orderBy", options.orderBy);
     const response = await this.call(url.toString());
     if (!response.ok) await this.fail(response);
     const payload = (await response.json()) as { documents?: FsDocument[] };

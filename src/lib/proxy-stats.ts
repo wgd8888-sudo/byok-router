@@ -29,8 +29,8 @@ import { getDocStore, type DocStore } from "./doc-store";
 import type { ProxyResult } from "./types";
 
 export const PROXY_STATS = "proxyStatsDaily";
-/** 한 번에 볼 수 있는 최대 일수. */
-export const PROXY_STATS_MAX_DAYS = 7;
+/** 한 번에 볼 수 있는 최대 일수(보관 기간 기본값 30일과 같다). */
+export const PROXY_STATS_MAX_DAYS = 30;
 /** 버퍼가 이만큼 쌓이면 쓴다(그 1회가 델타 전부를 담는다). */
 export const PROXY_STATS_FLUSH_EVENTS = 8;
 /** 마지막 쓰기 뒤 이만큼 지나면 다음 호출에서 쓴다. */
@@ -484,6 +484,33 @@ export interface ProxyStatsTotals {
   blocked: number;
   attempts: number;
   fallbacks: number;
+}
+
+/** 요약 패널의 배지용 비율(0~100, 소수 1자리). 계산할 수 없으면 null. */
+export interface ProxyStatsRates {
+  /** 성공률 = 성공 / 호출. */
+  successRate: number | null;
+  /** 폴백률 = 다음 후보로 넘어간 시도 / 시도(슬롯 시도 수). */
+  fallbackRate: number | null;
+  /** 차단률 = 가드에서 막힌 요청 / 호출. */
+  blockRate: number | null;
+}
+
+function percent(numerator: number, denominator: number): number | null {
+  if (!Number.isFinite(numerator) || !Number.isFinite(denominator) || denominator <= 0) return null;
+  return Math.round((numerator / denominator) * 1000) / 10;
+}
+
+/**
+ * 합계에서 성공률·폴백률·차단률을 계산한다. **순수 함수**.
+ * 폴백률의 분모는 호출 수가 아니라 **시도(attempts)** 다 — 한 호출이 여러 슬롯을 시도할 수 있기 때문이다.
+ */
+export function proxyStatsRates(totals: ProxyStatsTotals): ProxyStatsRates {
+  return {
+    successRate: percent(totals.success, totals.calls),
+    fallbackRate: percent(totals.fallbacks, totals.attempts),
+    blockRate: percent(totals.blocked, totals.calls),
+  };
 }
 
 export interface ProxyStatsView {

@@ -40,8 +40,8 @@ import {
 import type { ProxyResult } from "./types";
 
 export const PROXY_SHARE_STATS = "proxyShareStatsDaily";
-/** 조회에서 한 번에 볼 수 있는 최대 일수. */
-export const PROXY_SHARE_STATS_MAX_DAYS = 7;
+/** 조회에서 한 번에 볼 수 있는 최대 일수(보관 기간 기본값 30일과 같다). */
+export const PROXY_SHARE_STATS_MAX_DAYS = 30;
 /** 문서 하나가 기억하는 호출자 라벨 상한(문서 크기 보호). */
 export const PROXY_SHARE_STATS_CALLER_CAP = 50;
 /** 조회 결과의 인스턴스 캐시 수명. */

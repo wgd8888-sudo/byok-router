@@ -1,6 +1,6 @@
 "use client";
 
-import { Activity, CircleAlert, RefreshCw } from "lucide-react";
+import { Activity, CircleAlert, RefreshCw, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 
 interface StatsRow {
@@ -94,7 +94,12 @@ interface StatsPayload {
   scope: "all" | "self" | "tenant";
   tenant: string | null;
   selfActor: string;
+  /** 관리자 여부 — 정리 버튼 표시용(권한은 서버가 다시 확인한다). */
+  isAdmin?: boolean;
   days: number;
+  daysOptions?: number[];
+  /** 성공률·폴백률 배지(0~100, 계산 불가면 null). */
+  rates?: { successRate: number | null; fallbackRate: number | null; blockRate: number | null };
   rows: StatsRow[];
   tenants: TenantSummary[] | null;
   totals: {
@@ -125,7 +130,34 @@ interface StatsPayload {
     maxWritesPerHour: number;
     readCap: number;
     sharedReadCap?: number;
+    maxDays?: number;
   };
+  /** 보관 정책(일별 통계 TTL). */
+  retention?: { days: number; minDays: number; maxDays: number; pruneApi: string };
+  note: string;
+}
+
+interface PruneResult {
+  ok: boolean;
+  dryRun: boolean;
+  retention: { days: number; cutoffDayKey: string; today: string };
+  limits: { scanCap: number; deleteCap: number };
+  collections: Array<{
+    collection: string;
+    scanned: number;
+    candidates: number;
+    selected: number;
+    deleted: number;
+    failed: number;
+    skipped: number;
+    truncated: boolean;
+    order: "dayKey" | "id";
+    oldestDayKey: string | null;
+    newestDayKey: string | null;
+    error: string | null;
+  }>;
+  totals: { candidates: number; selected: number; deleted: number; failed: number; more: boolean; available: boolean };
+  message: string;
   note: string;
 }
 
@@ -134,19 +166,30 @@ function stamp(ms: number): string {
   return new Date(ms).toISOString().slice(5, 16).replace("T", " ");
 }
 
+const DAY_CHOICES = [1, 7, 14, 30];
+
+function rate(value: number | null | undefined): string {
+  return typeof value === "number" && Number.isFinite(value) ? `${value}%` : "—";
+}
+
 /**
  * 프록시 호출 요약(`proxyStatsDaily`) — 인스턴스가 바뀌어도 남는 일별 카운터.
  * 읽기 상한·캐시로 무료 읽기 한도를 지키고, 출처(몇 초 전 결과·읽은 문서 수)를 숨기지 않는다.
+ * v0.2.16: 조회 기간(1·7·14·30일) 전환, 성공률·폴백률 배지, 관리자용 보관 정리(미리보기 → 실행).
  */
 export function ProxyStatsPanel() {
   const [data, setData] = useState<StatsPayload | null>(null);
+  const [days, setDays] = useState(7);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [prune, setPrune] = useState<PruneResult | null>(null);
+  const [pruneBusy, setPruneBusy] = useState(false);
+  const [pruneError, setPruneError] = useState<string | null>(null);
 
-  const load = useCallback(async (fresh = false) => {
+  const load = useCallback(async (windowDays: number, fresh = false) => {
     setBusy(true);
     try {
-      const response = await fetch(`/api/v1/proxy/stats?days=7${fresh ? "&fresh=1" : ""}`, {
+      const response = await fetch(`/api/v1/proxy/stats?days=${windowDays}${fresh ? "&fresh=1" : ""}`, {
         cache: "no-store",
       });
       if (!response.ok) {
@@ -165,8 +208,39 @@ export function ProxyStatsPanel() {
   }, []);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    void load(days);
+  }, [load, days]);
+
+  /** 보관 정리 — 1단계는 미리보기(dryRun), 2단계는 실제 삭제. */
+  const runPrune = useCallback(
+    async (dryRun: boolean) => {
+      setPruneBusy(true);
+      setPruneError(null);
+      try {
+        const response = await fetch("/api/v1/proxy/stats/prune", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ dryRun }),
+          cache: "no-store",
+        });
+        if (!response.ok) {
+          const detail = (await response.json().catch(() => null)) as { error?: { message?: string } } | null;
+          setPruneError(detail?.error?.message ?? "정리를 실행하지 못했습니다.");
+          setPrune(null);
+          return;
+        }
+        const payload = (await response.json()) as PruneResult;
+        setPrune(payload);
+        if (!dryRun) await load(days, true);
+      } catch {
+        setPruneError("정리를 실행하지 못했습니다.");
+        setPrune(null);
+      } finally {
+        setPruneBusy(false);
+      }
+    },
+    [days, load],
+  );
 
   const totals = data?.totals;
   const rows = data?.rows ?? [];
@@ -185,19 +259,47 @@ export function ProxyStatsPanel() {
             </p>
           </div>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center justify-end gap-2">
           {totals ? (
-            <span className="mono inline-flex items-center gap-2 rounded-full border border-line px-2.5 py-1 text-[10px] uppercase tracking-wider">
+            <span className="mono inline-flex flex-wrap items-center gap-2 rounded-full border border-line px-2.5 py-1 text-[10px] uppercase tracking-wider">
               <span>호출 {totals.calls}</span>
               <span className="text-accent">성공 {totals.success}</span>
               <span className="text-warn">실패 {totals.failed}</span>
               <span className="text-muted">차단 {totals.blocked}</span>
             </span>
           ) : null}
+          <span
+            className="mono inline-flex items-center gap-2 rounded-full border border-accent/40 bg-accent/5 px-2.5 py-1 text-[10px]"
+            data-testid="proxy-stats-rates"
+            title="성공률 = 성공/호출 · 폴백률 = 다음 후보로 넘어간 시도/시도한 슬롯 수"
+          >
+            <span>
+              성공률 <span className="text-accent">{rate(data?.rates?.successRate)}</span>
+            </span>
+            <span className="text-muted">·</span>
+            <span>
+              폴백률 <span className="text-warn">{rate(data?.rates?.fallbackRate)}</span>
+            </span>
+          </span>
+          <span className="inline-flex items-center gap-1 rounded-lg border border-line px-1 py-0.5" data-testid="proxy-stats-days">
+            {DAY_CHOICES.map((choice) => (
+              <button
+                className={`rounded-md px-2 py-0.5 text-[10px] ${
+                  days === choice ? "bg-accent/15 font-semibold text-accent" : "text-muted hover:text-ink"
+                }`}
+                disabled={busy}
+                key={choice}
+                onClick={() => setDays(choice)}
+                type="button"
+              >
+                {choice === 1 ? "오늘" : `${choice}일`}
+              </button>
+            ))}
+          </span>
           <button
             className="inline-flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1 text-[11px] hover:border-accent/50 disabled:opacity-50"
             disabled={busy}
-            onClick={() => void load(true)}
+            onClick={() => void load(days, true)}
             type="button"
           >
             <RefreshCw className={`h-3 w-3 ${busy ? "animate-spin" : ""}`} />
@@ -406,6 +508,61 @@ export function ProxyStatsPanel() {
           </div>
         ) : null}
 
+        {data?.isAdmin ? (
+          <div className="mt-4 rounded-2xl border border-line border-dashed px-3 py-3" data-testid="proxy-stats-prune">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-[11px] font-medium">
+                {data.retention?.days ?? 30}일 지난 일별 통계 정리
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1 text-[11px] hover:border-warn/50 disabled:opacity-50"
+                  data-testid="proxy-stats-prune-preview"
+                  disabled={pruneBusy}
+                  onClick={() => void runPrune(true)}
+                  type="button"
+                >
+                  <Trash2 className={`h-3 w-3 ${pruneBusy ? "animate-pulse" : ""}`} />
+                  {pruneBusy ? "확인하는 중…" : "어떤 문서가 지워질지 보기"}
+                </button>
+                {prune && prune.dryRun && prune.totals.candidates > 0 ? (
+                  <button
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-warn/60 bg-warn/10 px-2.5 py-1 text-[11px] font-semibold text-warn hover:bg-warn/20 disabled:opacity-50"
+                    data-testid="proxy-stats-prune-run"
+                    disabled={pruneBusy}
+                    onClick={() => void runPrune(false)}
+                    type="button"
+                  >
+                    {prune.totals.candidates}건 지우기
+                  </button>
+                ) : null}
+              </div>
+            </div>
+            {pruneError ? <p className="mt-1 text-[10px] text-warn">{pruneError}</p> : null}
+            {prune ? (
+              <div className="mt-1.5 space-y-0.5 text-[10px] text-muted" data-testid="proxy-stats-prune-result">
+                <p>
+                  {prune.dryRun ? "미리보기" : "실행 결과"} · 보관 {prune.retention.days}일 · 기준일{" "}
+                  {prune.retention.cutoffDayKey} 이전 문서
+                  {prune.totals.available ? "" : " · 저장소 일부 읽기 실패"}
+                </p>
+                <p>
+                  {prune.collections.map((row) => (
+                    <span className="mono mr-3 inline-block" key={row.collection}>
+                      {row.collection}: 스캔 {row.scanned} · 후보 {row.candidates} · 삭제 {row.deleted}
+                      {row.failed > 0 ? ` · 실패 ${row.failed}` : ""}
+                      {row.truncated ? " · 더 있음" : ""}
+                      {row.error ? ` · 오류: ${row.error}` : ""}
+                    </span>
+                  ))}
+                </p>
+                <p>{prune.message}</p>
+                <p className="text-[10px]">{prune.note}</p>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
         {data ? (
           <p className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px] leading-relaxed text-muted">
             <span>
@@ -420,7 +577,7 @@ export function ProxyStatsPanel() {
             </span>
             <span>
               저장: 호출 {data.flush.eventsPerFlush}건 또는 {data.flush.intervalSeconds}초마다 1쓰기 · 인스턴스당
-              시간 {data.flush.maxWritesPerHour}회 상한
+              시간 {data.flush.maxWritesPerHour}회 상한 · 보관 {data.retention?.days ?? 30}일
               {data.flush.enabled ? "" : " (현재 기록 꺼짐)"}
             </span>
             <span className="text-[10px]">{data.read.available ? data.note : "저장소 조회 실패"}</span>

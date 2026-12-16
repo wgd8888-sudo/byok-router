@@ -19,8 +19,14 @@ import {
   PROXY_STATS_TTL_MS,
   PROXY_STATS,
   proxyStatsEnabled,
+  proxyStatsRates,
   readProxyStats,
 } from "@/src/lib/proxy-stats";
+import {
+  STATS_RETENTION_DEFAULT_DAYS,
+  STATS_RETENTION_MAX_DAYS,
+  STATS_RETENTION_MIN_DAYS,
+} from "@/src/lib/stats-retention";
 import { requirePrincipal } from "@/src/lib/session-user";
 
 export const dynamic = "force-dynamic";
@@ -132,7 +138,16 @@ export async function GET(request: Request): Promise<Response> {
     scope: all ? "all" : tenant === selfActor ? "self" : "tenant",
     tenant: all ? null : tenant,
     selfActor,
+    /** 관리자 여부(화면이 정리 버튼을 보여 줄지 결정한다). 권한 판단은 서버가 한다. */
+    isAdmin: principal.kind === "admin",
     days: view.days,
+    daysOptions: [1, 7, 14, PROXY_STATS_MAX_DAYS],
+    rates: proxyStatsRates(view.totals),
+    /** 공유 호출(소유자 관점)의 같은 비율 — 전체·테넌트 모두 합계가 있다. */
+    sharedRates: {
+      successRate: proxyStatsRates(sharedPayload.totals).successRate,
+      fallbackRate: proxyStatsRates(sharedPayload.totals).fallbackRate,
+    },
     rows: view.rows,
     tenants: view.tenants,
     totals: view.totals,
@@ -156,6 +171,14 @@ export async function GET(request: Request): Promise<Response> {
       maxWritesPerHour: PROXY_STATS_MAX_WRITES_PER_HOUR,
       readCap: PROXY_STATS_READ_CAP,
       sharedReadCap: PROXY_SHARE_STATS_ALL_READ_CAP,
+      maxDays: PROXY_STATS_MAX_DAYS,
+    },
+    /** 보관 정책(v0.2.16) — 화면의 2단계 정리 버튼이 이 값을 쓴다. */
+    retention: {
+      days: STATS_RETENTION_DEFAULT_DAYS,
+      minDays: STATS_RETENTION_MIN_DAYS,
+      maxDays: STATS_RETENTION_MAX_DAYS,
+      pruneApi: "/api/v1/proxy/stats/prune",
     },
     note:
       view.available

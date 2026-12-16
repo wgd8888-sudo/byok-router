@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { GET as proxyStatsGet } from "@/app/api/v1/proxy/stats/route";
+import { POST as prunePost } from "@/app/api/v1/proxy/stats/prune/route";
 import { POST as proxyPost } from "@/app/api/v1/proxy/route";
 import { POST as sharedProxyPost } from "@/app/api/v1/share/[code]/route";
 import { POST as invitesPost } from "@/app/api/share/invites/route";
 import { POST as redeemPost } from "@/app/api/share/redeem/route";
 import { POST as slotsPost } from "@/app/api/slots/route";
-import { auditActorLabel } from "@/src/lib/audit";
+import { auditActorLabel, listAudit } from "@/src/lib/audit";
 import { SESSION_COOKIE, issueSession } from "@/src/lib/auth";
 import { getDocStore, resetDocStoreForTests } from "@/src/lib/doc-store";
 import {
@@ -30,6 +31,13 @@ const savedEnv: Record<string, string | undefined> = {};
 const ALICE = auditActorLabel("u_alice");
 const BOB = auditActorLabel("u_bob");
 const TODAY = proxyStatsDayKey(Date.now());
+
+/** 오늘부터 N일 전의 UTC 날짜 키(시험용 문서 날짜). */
+function daysAgoKey(days: number): string {
+  const base = new Date(`${TODAY}T00:00:00.000Z`);
+  base.setUTCDate(base.getUTCDate() - days);
+  return base.toISOString().slice(0, 10);
+}
 
 beforeEach(() => {
   for (const key of ENV_KEYS) savedEnv[key] = process.env[key];
@@ -76,6 +84,9 @@ interface StatsResponse {
   scope: "all" | "self" | "tenant";
   tenant: string | null;
   selfActor: string;
+  isAdmin?: boolean;
+  rates?: { successRate: number | null; fallbackRate: number | null; blockRate: number | null };
+  retention?: { days: number; minDays: number; maxDays: number; pruneApi: string };
   days: number;
   rows: Array<{ tenant: string; dayKey: string; calls: number; success: number; latencyMsAvg: number }>;
   tenants: Array<{ tenant: string; calls: number; days: number }> | null;
@@ -157,7 +168,7 @@ describe("GET /api/v1/proxy/stats", () => {
     expect(data.totals.calls).toBe(12);
     expect(data.tenants).toBeNull();
     expect(data.read.available).toBe(true);
-    expect(data.read.scanned).toBe(7);
+    expect(data.read.scanned).toBe(30);
 
     const serialized = JSON.stringify(data);
     expect(serialized).not.toContain("u_alice");
@@ -198,7 +209,7 @@ describe("GET /api/v1/proxy/stats", () => {
 
     const mine = (await (await proxyStatsGet(get(`${STATS}?owner=me`, adminCookie()))).json()) as StatsResponse;
     expect(mine.scope).toBe("self");
-    expect(mine.read.scanned).toBe(7);
+    expect(mine.read.scanned).toBe(30);
 
     const one = (await (await proxyStatsGet(get(`${STATS}?owner=${BOB}`, adminCookie()))).json()) as StatsResponse;
     expect(one.scope).toBe("tenant");
@@ -207,21 +218,30 @@ describe("GET /api/v1/proxy/stats", () => {
 
   it("days 를 상·하한으로 정규화한다", async () => {
     const wide = (await (await proxyStatsGet(get(`${STATS}?days=99`, adminCookie()))).json()) as StatsResponse;
-    expect(wide.days).toBe(7);
+    expect(wide.days).toBe(30);
     expect(wide.read.readCap).toBe(60);
 
     // 단일 테넌트 조회는 날짜 수만큼만 읽는다(읽기 N회).
     const member = (await (
       await proxyStatsGet(get(`${STATS}?days=99`, userCookie("alice")))
     ).json()) as StatsResponse;
-    expect(member.days).toBe(7);
-    expect(member.read.scanned).toBe(7);
+    expect(member.days).toBe(30);
+    expect(member.read.scanned).toBe(30);
 
     const narrow = (await (
       await proxyStatsGet(get(`${STATS}?days=0`, userCookie("alice")))
     ).json()) as StatsResponse;
     expect(narrow.days).toBe(1);
     expect(narrow.read.scanned).toBe(1);
+
+    // 화면의 기간 전환(오늘·7·14·30일)이 그대로 통한다.
+    for (const windowDays of [1, 7, 14, 30]) {
+      const view = (await (
+        await proxyStatsGet(get(`${STATS}?days=${windowDays}&fresh=1`, userCookie("alice")))
+      ).json()) as StatsResponse;
+      expect(view.days).toBe(windowDays);
+      expect(view.read.scanned).toBe(windowDays);
+    }
   });
 
   it("30초 캐시를 쓰고 fresh=1 로 건너뛴다", async () => {
@@ -245,6 +265,27 @@ describe("GET /api/v1/proxy/stats", () => {
     const data = (await (await proxyStatsGet(get(STATS, userCookie("alice")))).json()) as StatsResponse;
     expect(data.flush).toMatchObject({ eventsPerFlush: 8, intervalSeconds: 60, maxWritesPerHour: 240, enabled: true });
     expect(data.note).toContain("uid");
+  });
+
+  it("관리자 여부·기간 선택·성공·폴백 비율·보관 정책을 함께 알린다", async () => {
+    await seedStats(ALICE, TODAY, 4);
+    await seedStats(ALICE, daysAgoKey(1), 2);
+    const data = (await (
+      await proxyStatsGet(get(`${STATS}?days=7&fresh=1`, userCookie("alice")))
+    ).json()) as StatsResponse;
+    expect(data.isAdmin).toBe(false);
+    // seed 는 성공만 넣으므로 성공률 100%, 폴백은 0% 다.
+    expect(data.rates).toEqual({ successRate: 100, fallbackRate: 0, blockRate: 0 });
+    expect(data.retention).toMatchObject({ days: 30, minDays: 7, maxDays: 90, pruneApi: "/api/v1/proxy/stats/prune" });
+
+    const admin = (await (await proxyStatsGet(get(STATS, adminCookie()))).json()) as StatsResponse;
+    expect(admin.isAdmin).toBe(true);
+
+    // 기록이 없으면 비율을 계산하지 않는다(null).
+    const emptyMember = (await (
+      await proxyStatsGet(get(`${STATS}?fresh=1`, userCookie("carol")))
+    ).json()) as StatsResponse;
+    expect(emptyMember.rates).toEqual({ successRate: null, fallbackRate: null, blockRate: null });
   });
 });
 
@@ -352,7 +393,7 @@ describe("공유 호출 소유자 통계(shared)", () => {
     expect(data.shared).not.toBeNull();
     expect(data.shared?.available).toBe(true);
     expect(data.shared?.rows).toEqual([]);
-    expect(data.shared?.read.scanned).toBe(7);
+    expect(data.shared?.read.scanned).toBe(30);
     expect(data.sharedNote).toBeNull();
   });
 
@@ -482,5 +523,160 @@ describe("공유 호출 소유자 통계(shared)", () => {
 
     const fresh = (await (await proxyStatsGet(get(`${STATS}?fresh=1`, userCookie("alice")))).json()) as StatsResponse;
     expect(fresh.shared?.totals.calls).toBe(9);
+  });
+});
+
+describe("POST /api/v1/proxy/stats/prune — 보관 정리(v0.2.16)", () => {
+  const PRUNE = "http://localhost/api/v1/proxy/stats/prune";
+  const daysAgo = daysAgoKey;
+
+  interface PruneResponse {
+    ok: boolean;
+    dryRun: boolean;
+    retention: { days: number; defaultDays: number; minDays: number; maxDays: number; cutoffDayKey: string; today: string };
+    limits: { scanCap: number; deleteCap: number };
+    collections: Array<{
+      collection: string;
+      scanned: number;
+      candidates: number;
+      selected: number;
+      deleted: number;
+      failed: number;
+      skipped: number;
+      truncated: boolean;
+      order: "dayKey" | "id";
+      error: string | null;
+    }>;
+    totals: { candidates: number; selected: number; deleted: number; failed: number; more: boolean; available: boolean };
+    message: string;
+    note: string;
+  }
+
+  it("비로그인 401 · 일반 회원 403 이고 아무 문서도 지우지 않는다", async () => {
+    await seedStats(ALICE, daysAgo(60), 3);
+    const anonymous = await prunePost(post(PRUNE, {}));
+    expect(anonymous.status).toBe(401);
+    const member = await prunePost(post(PRUNE, { dryRun: false }, userCookie("alice")));
+    expect(member.status).toBe(403);
+    expect(await getDocStore().get(PROXY_STATS, proxyStatsDocId(ALICE, daysAgo(60)))).not.toBeNull();
+  });
+
+  it("관리자 미리보기(dryRun)는 후보만 알려주고 지우지 않는다", async () => {
+    await seedStats(ALICE, daysAgo(60), 3);
+    await seedStats(ALICE, daysAgo(3), 2);
+
+    const response = await prunePost(post(PRUNE, { dryRun: true }, adminCookie()));
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toContain("no-store");
+    const data = (await response.json()) as PruneResponse;
+    expect(data.dryRun).toBe(true);
+    expect(data.retention.days).toBe(30);
+    expect(data.retention.cutoffDayKey).toBe(daysAgo(29));
+    expect(data.totals.candidates).toBe(1);
+    expect(data.totals.deleted).toBe(0);
+    expect(data.collections.every((row) => row.deleted === 0)).toBe(true);
+    expect(data.message).toContain("미리보기");
+
+    // 아무것도 지우지 않았다.
+    expect(await getDocStore().get(PROXY_STATS, proxyStatsDocId(ALICE, daysAgo(60)))).not.toBeNull();
+  });
+
+  it("관리자 실행은 보관 기간이 지난 문서만 지운다(최근 문서·다른 컬렉션 유지)", async () => {
+    await seedStats(ALICE, daysAgo(60), 3);
+    await seedStats(ALICE, daysAgo(29), 1); // 보관 경계 — 남는다
+    await seedStats(ALICE, daysAgo(3), 2);
+    await getDocStore().put(PROXY_SHARE_STATS, shareStatsDocId(BOB, daysAgo(45)), {
+      tenant: BOB,
+      dayKey: daysAgo(45),
+      calls: 4,
+      callers: 1,
+    });
+    await getDocStore().put("otherCollection", "keep_me", { note: "통계가 아니다" });
+
+    const response = await prunePost(post(PRUNE, {}, adminCookie()));
+    expect(response.status).toBe(200);
+    const data = (await response.json()) as PruneResponse;
+    expect(data.dryRun).toBe(false);
+    expect(data.totals.deleted).toBe(2);
+
+    expect(await getDocStore().get(PROXY_STATS, proxyStatsDocId(ALICE, daysAgo(60)))).toBeNull();
+    expect(await getDocStore().get(PROXY_SHARE_STATS, shareStatsDocId(BOB, daysAgo(45)))).toBeNull();
+    expect(await getDocStore().get(PROXY_STATS, proxyStatsDocId(ALICE, daysAgo(29)))).not.toBeNull();
+    expect(await getDocStore().get(PROXY_STATS, proxyStatsDocId(ALICE, daysAgo(3)))).not.toBeNull();
+    expect(await getDocStore().get("otherCollection", "keep_me")).not.toBeNull();
+
+    // 응답에 uid·이메일·키 원문이 없다.
+    const serialized = JSON.stringify(data);
+    expect(serialized).not.toContain("u_alice");
+    expect(serialized).not.toContain("alice@example.com");
+  });
+
+  it("삭제는 한 번에 20건까지만 하고 more 로 남은 후보를 알린다", async () => {
+    for (let index = 0; index < 25; index += 1) {
+      await seedStats(ALICE, daysAgo(40 + index), 1);
+    }
+    const first = (await (await prunePost(post(PRUNE, {}, adminCookie()))).json()) as PruneResponse;
+    expect(first.totals.candidates).toBe(25);
+    expect(first.totals.selected).toBe(20);
+    expect(first.totals.deleted).toBe(20);
+    expect(first.totals.more).toBe(true);
+    expect(first.limits.deleteCap).toBe(20);
+    expect(first.limits.scanCap).toBe(40);
+    // 오래된 날짜부터 지우므로 가장 오래된 64일 전 문서가 사라지고 40일 전(최근)이 남는다.
+    expect(await getDocStore().get(PROXY_STATS, proxyStatsDocId(ALICE, daysAgo(64)))).toBeNull();
+    expect(await getDocStore().get(PROXY_STATS, proxyStatsDocId(ALICE, daysAgo(40)))).not.toBeNull();
+
+    const second = (await (await prunePost(post(PRUNE, {}, adminCookie()))).json()) as PruneResponse;
+    expect(second.totals.deleted).toBe(5);
+    expect(second.totals.more).toBe(false);
+  });
+
+  it("보관 기간을 7~90일로 클램프한다", async () => {
+    const narrow = (await (
+      await prunePost(post(PRUNE, { dryRun: true, retentionDays: 1 }, adminCookie()))
+    ).json()) as PruneResponse;
+    expect(narrow.retention.days).toBe(7);
+    expect(narrow.retention.cutoffDayKey).toBe(daysAgo(6));
+
+    const wide = (await (
+      await prunePost(post(PRUNE, { dryRun: true, retentionDays: 999 }, adminCookie()))
+    ).json()) as PruneResponse;
+    expect(wide.retention.days).toBe(90);
+
+    const odd = (await (
+      await prunePost(post(PRUNE, { dryRun: true, retentionDays: "abc" }, adminCookie()))
+    ).json()) as PruneResponse;
+    expect(odd.retention.days).toBe(30);
+  });
+
+  it("감사 로그에 stats.prune 이 테넌트 라벨·건수만 남는다", async () => {
+    await seedStats(ALICE, daysAgo(60), 3);
+    const response = await prunePost(post(PRUNE, {}, adminCookie()));
+    expect(response.status).toBe(200);
+
+    const entry = listAudit(50).find((item) => item.event === "stats.prune");
+    expect(entry).toBeTruthy();
+    expect(entry?.actor).toMatch(/^t_[a-f0-9]{12}$/);
+    expect(entry?.note).toContain("삭제 1건");
+    const serialized = JSON.stringify(entry);
+    expect(serialized).not.toContain("u_");
+    expect(serialized).not.toContain("sk-");
+  });
+
+  it("정리 뒤 조회는 캐시를 건너뛰고 지운 문서를 보지 않는다", async () => {
+    await seedStats(ALICE, daysAgo(60), 3);
+    await seedStats(ALICE, TODAY, 2);
+    const before = (await (
+      await proxyStatsGet(get(`${STATS}?days=30&fresh=1`, userCookie("alice")))
+    ).json()) as StatsResponse;
+    expect(before.read.scanned).toBe(30);
+
+    const pruned = await prunePost(post(PRUNE, {}, adminCookie()));
+    expect(pruned.status).toBe(200);
+    // 정리는 조회 캐시도 비운다 — 다음 조회는 저장소에서 다시 읽는다.
+    const after = (await (await proxyStatsGet(get(`${STATS}?days=30`, userCookie("alice")))).json()) as StatsResponse;
+    expect(after.read.cached).toBe(false);
+    expect(after.rows.every((row) => row.dayKey !== daysAgo(60))).toBe(true);
+    expect(after.rows.some((row) => row.dayKey === TODAY)).toBe(true);
   });
 });

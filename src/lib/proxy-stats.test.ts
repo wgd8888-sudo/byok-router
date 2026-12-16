@@ -10,6 +10,7 @@ import {
   parseProxyStatsDoc,
   proxyStatsDayKey,
   proxyStatsDocId,
+  proxyStatsRates,
   readProxyStats,
   recordProxyOutcome,
   recentProxyStatsDayKeys,
@@ -111,8 +112,8 @@ describe("summarizeProxyResult — 프록시 결과 요약", () => {
       "2026-01-01",
       "2025-12-31",
     ]);
-    // 상·하한 정규화
-    expect(recentProxyStatsDayKeys(NOW, 99)).toHaveLength(7);
+    // 상·하한 정규화(조회 가능한 최대 = 보관 기간 기본값 30일)
+    expect(recentProxyStatsDayKeys(NOW, 99)).toHaveLength(30);
     expect(recentProxyStatsDayKeys(NOW, 0)).toHaveLength(1);
   });
 });
@@ -451,5 +452,36 @@ describe("readProxyStats — 테넌트·전체 조회", () => {
     expect(view.available).toBe(false);
     expect(view.rows).toEqual([]);
     expect(view.totals.calls).toBe(0);
+  });
+});
+
+describe("proxyStatsRates", () => {
+  it("성공률·폴백률·차단률을 0~100 소수 1자리로 계산한다", () => {
+    expect(
+      proxyStatsRates({ calls: 4, success: 3, failed: 1, blocked: 0, attempts: 6, fallbacks: 2 }),
+    ).toEqual({ successRate: 75, fallbackRate: 33.3, blockRate: 0 });
+  });
+
+  it("호출·시도가 없으면 null 이다(0% 로 오해하지 않게)", () => {
+    expect(proxyStatsRates({ calls: 0, success: 0, failed: 0, blocked: 0, attempts: 0, fallbacks: 0 })).toEqual({
+      successRate: null,
+      fallbackRate: null,
+      blockRate: null,
+    });
+    // 호출은 있지만 시도가 0인 경우(런타임 예외) 폴백률만 null.
+    const exceptionOnly = proxyStatsRates({ calls: 1, success: 0, failed: 1, blocked: 0, attempts: 0, fallbacks: 0 });
+    expect(exceptionOnly.successRate).toBe(0);
+    expect(exceptionOnly.fallbackRate).toBeNull();
+  });
+
+  it("차단만 있는 호출은 차단률 100% 다", () => {
+    const rates = proxyStatsRates({ calls: 2, success: 0, failed: 0, blocked: 2, attempts: 0, fallbacks: 0 });
+    expect(rates).toEqual({ successRate: 0, fallbackRate: null, blockRate: 100 });
+  });
+
+  it("폴백률의 분모는 호출이 아니라 시도 수다", () => {
+    // 1회 호출이 3개 슬롯을 시도해 2번 폴백 → 66.7%
+    const rates = proxyStatsRates({ calls: 1, success: 1, failed: 0, blocked: 0, attempts: 3, fallbacks: 2 });
+    expect(rates.fallbackRate).toBe(66.7);
   });
 });

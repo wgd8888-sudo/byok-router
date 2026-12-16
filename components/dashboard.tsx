@@ -121,6 +121,7 @@ const AUDIT_LABEL: Record<string, string> = {
   "proxy.blocked": "차단",
   "proxy.ssrf_blocked": "SSRF 차단",
   "proxy.ratelimit": "한도 신호",
+  "stats.prune": "통계 정리",
 };
 
 export function Dashboard() {

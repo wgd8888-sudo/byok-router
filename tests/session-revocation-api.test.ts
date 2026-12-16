@@ -230,7 +230,7 @@ describe("로그아웃 경로 정리", () => {
         invalidation: string;
       };
     };
-    expect(data.version).toBe("0.2.15");
+    expect(data.version).toBe("0.2.16");
     expect(data.auth.protectedEndpoints).toContain("/api/auth/logout-all");
     expect(data.features.sessions).toContain("revokedBefore");
     // v0.2.8: Firebase IDP(refresh token) best-effort 폐기까지 광고한다.

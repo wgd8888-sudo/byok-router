@@ -30,11 +30,20 @@ import {
   PROXY_SHARE_STATS_FLUSH_EVENTS,
   PROXY_SHARE_STATS_FLUSH_INTERVAL_MS,
   PROXY_SHARE_STATS_MAX_BUCKETS,
+  PROXY_SHARE_STATS_MAX_DAYS,
   PROXY_SHARE_STATS_MAX_PENDING,
   PROXY_SHARE_STATS_MAX_WRITES_PER_HOUR,
   PROXY_SHARE_STATS_NOTE,
   PROXY_SHARE_STATS_TTL_MS,
 } from "@/src/lib/proxy-share-stats";
+import {
+  STATS_RETENTION_COLLECTIONS,
+  STATS_RETENTION_DEFAULT_DAYS,
+  STATS_RETENTION_DELETE_CAP,
+  STATS_RETENTION_MAX_DAYS,
+  STATS_RETENTION_MIN_DAYS,
+  STATS_RETENTION_SCAN_CAP,
+} from "@/src/lib/stats-retention";
 import { PROVIDER_FREE_LIMITS, describeFreeLimit } from "@/src/lib/provider-limits";
 import { CATEGORY_META, CATEGORY_ORDER, PROVIDER_LIST } from "@/src/lib/providers";
 import { firestoreConfigured, firestoreCredentialMode, firestoreLastError } from "@/src/lib/repository";
@@ -126,11 +135,21 @@ export async function GET(): Promise<Response> {
       maxDays: PROXY_STATS_MAX_DAYS,
       readCap: PROXY_STATS_READ_CAP,
       ttlSeconds: Math.round(PROXY_STATS_TTL_MS / 1000),
+      /** 보관 정책 — 오래된 날짜 문서 정리(v0.2.16). */
+      retentionDays: STATS_RETENTION_DEFAULT_DAYS,
+      retentionRange: { minDays: STATS_RETENTION_MIN_DAYS, maxDays: STATS_RETENTION_MAX_DAYS },
+      pruneApi: "/api/v1/proxy/stats/prune (POST, admin only, dryRun preview)",
+      pruneLimits: {
+        scanCap: STATS_RETENTION_SCAN_CAP,
+        deleteCap: STATS_RETENTION_DELETE_CAP,
+        collections: [...STATS_RETENTION_COLLECTIONS],
+      },
       /** 키 소유자 관점 공유 호출 요약(별도 컬렉션). */
       share: {
         collection: PROXY_SHARE_STATS,
         api: "/api/v1/proxy/stats?days=7 (shared)",
         callerCap: PROXY_SHARE_STATS_CALLER_CAP,
+        maxDays: PROXY_SHARE_STATS_MAX_DAYS,
         ttlSeconds: Math.round(PROXY_SHARE_STATS_TTL_MS / 1000),
         flush: {
           eventsPerFlush: PROXY_SHARE_STATS_FLUSH_EVENTS,

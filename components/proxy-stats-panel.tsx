@@ -253,9 +253,9 @@ export function ProxyStatsPanel() {
             <Activity className="h-4 w-4" />
           </span>
           <div>
-            <h2 className="text-sm font-semibold">오늘의 프록시 요약</h2>
+            <h2 className="text-sm font-semibold">프록시 호출 요약</h2>
             <p className="text-[11px] text-muted">
-              호출 결과를 테넌트×날짜로 모아 둡니다. 인스턴스가 바뀌거나 재시작해도 남습니다.
+              호출 결과를 테넌트×날짜로 모아 둡니다(기간 선택). 인스턴스가 바뀌거나 재시작해도 남습니다.
             </p>
           </div>
         </div>

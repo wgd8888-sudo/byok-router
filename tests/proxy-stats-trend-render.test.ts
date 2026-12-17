@@ -1,0 +1,71 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it } from "vitest";
+import { ProxyStatsTrend } from "../components/proxy-stats-trend";
+
+/** 오늘·어제·그제(UTC) — 추이 창이 실제 날짜 기준이라 날짜를 계산해 쓴다. */
+function dayKeyBefore(days: number): string {
+  const base = new Date();
+  base.setUTCDate(base.getUTCDate() - days);
+  return base.toISOString().slice(0, 10);
+}
+
+function render(rows: Parameters<typeof ProxyStatsTrend>[0]["rows"], days = 7): string {
+  return renderToStaticMarkup(createElement(ProxyStatsTrend, { rows, days }));
+}
+
+describe("ProxyStatsTrend — 실제 렌더(SVG·전일 대비 배지)", () => {
+  it("3일 데이터면 지표별 SVG 스파크라인과 전일 대비 배지를 그린다", () => {
+    const html = render([
+      { dayKey: dayKeyBefore(2), calls: 4, success: 2, attempts: 6, fallbacks: 1, latencyMsAvg: 400 },
+      { dayKey: dayKeyBefore(1), calls: 6, success: 6, attempts: 6, fallbacks: 0, latencyMsAvg: 100 },
+      { dayKey: dayKeyBefore(0), calls: 2, success: 1, attempts: 3, fallbacks: 1, latencyMsAvg: 300 },
+    ]);
+
+    // 세 지표 카드 + 스파크라인 SVG + 실제 경로(선)
+    expect(html).toContain('data-testid="proxy-stats-trend"');
+    expect(html).toContain('data-testid="proxy-stats-trend-spark-calls"');
+    expect(html).toContain('data-testid="proxy-stats-trend-spark-successRate"');
+    expect(html).toContain('data-testid="proxy-stats-trend-spark-latencyMsAvg"');
+    // 아이콘 SVG 와 구분하려고 스파크라인의 viewBox·경로 속성으로 센다.
+    expect(html.match(/viewBox="0 0 120 32"/g)?.length).toBe(3);
+    expect(html.match(/vector-effect="non-scaling-stroke"/g)?.length).toBeGreaterThanOrEqual(3);
+    expect(html).toContain("전일 대비 -4회"); // 호출 6 → 2
+    expect(html).toContain("전일 대비 -50%p"); // 성공률 100% → 50%
+    expect(html).toContain("전일 대비 +200ms"); // 지연 100 → 300
+    expect(html).toContain("기록 3일 / 7일");
+  });
+
+  it("기록이 없으면 빈 상태 문구를 보여 주고 SVG 는 그리지 않는다", () => {
+    const html = render([], 7);
+    expect(html).toContain('data-testid="proxy-stats-trend-empty"');
+    expect(html).toContain("추이를 그릴 기록이 없습니다");
+    expect(html).not.toContain('viewBox="0 0 120 32"');
+    expect(html).not.toContain('fill="currentColor"');
+  });
+
+  it("1일 기록뿐이면 점 하나 + '비교할 이전 기록 없음' (거짓 증감 없음)", () => {
+    const html = render([{ dayKey: dayKeyBefore(0), calls: 1, success: 1, attempts: 1, fallbacks: 0, latencyMsAvg: 47 }]);
+    expect(html.match(/<circle cx=/g)?.length).toBe(2); // 성공률·지연은 모르는 날이 끊겨 점 하나
+    expect(html.match(/vector-effect="non-scaling-stroke"/g)?.length).toBe(1); // 호출 수는 0 들 + 오늘 값의 선
+    expect(html).toContain("비교할 이전 기록 없음");
+    expect(html).not.toContain("전일 대비 +");
+    expect(html).not.toContain("전일 대비 -");
+    expect(html).not.toContain("전일 대비 변화");
+  });
+
+  it("공유 호출 추이는 지표를 지정한 만큼만 그린다(호출 수·성공률)", () => {
+    const html = renderToStaticMarkup(
+      createElement(ProxyStatsTrend, {
+        days: 7,
+        metrics: ["calls", "successRate"],
+        rows: [{ dayKey: dayKeyBefore(0), calls: 1, success: 1, attempts: 1, fallbacks: 0, latencyMsAvg: 10 }],
+        testId: "proxy-share-trend",
+        title: "공유 호출 추이",
+      }),
+    );
+    expect(html).toContain('data-testid="proxy-share-trend"');
+    expect(html.match(/viewBox="0 0 120 32"/g)?.length).toBe(2);
+    expect(html).toContain("공유 호출 추이");
+  });
+});

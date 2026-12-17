@@ -144,6 +144,15 @@ export async function GET(): Promise<Response> {
         deleteCap: STATS_RETENTION_DELETE_CAP,
         collections: [...STATS_RETENTION_COLLECTIONS],
       },
+      /** 추이 시각화 — 클라이언트가 `rows[]` 로 그리는 순수 SVG(v0.2.17). */
+      trend: {
+        source: "/api/v1/proxy/stats → rows[] (client-side, no extra reads)",
+        chart: "inline SVG sparkline (no chart library, 0 cost)",
+        metrics: ["calls", "successRate", "latencyMsAvg", "fallbackRate"],
+        delta: "last two recorded days — gap-aware, %p for rates, ms for latency",
+        emptyState: "0일 기록 → 빈 상태 문구 · 1일 기록 → 점 + 비교할 이전 기록 없음",
+        note: "기록 없는 날짜는 성공률·지연 선을 끊고(모름), 호출 수는 0 으로 본다. 표시 전용이라 저장소 읽기를 더 하지 않습니다.",
+      },
       /** 키 소유자 관점 공유 호출 요약(별도 컬렉션). */
       share: {
         collection: PROXY_SHARE_STATS,
@@ -232,9 +241,11 @@ export async function GET(): Promise<Response> {
       counters:
         "GET /api/health/counters?run=1 (admin session, explicit, 60s/20-per-hour, 3 writes/run): creates one test doc, increments it (updateMask + increment), reads it back and deletes it — fails with 503 if the counter transform is silently ignored",
       proxyStats:
-        "proxy outcomes aggregated per tenant per UTC day into proxyStatsDaily/{t_…}_{YYYY-MM-DD} (calls/success/failed/blocked/attempts/fallbacks/latency totals, max latency monotonic) — buffered: one write per 8 calls or 60s, 240 writes/hour per instance, failures keep the buffer; GET /api/v1/proxy/stats reads the last 7 days (member: own tenant only, admin: all with a 60-doc read cap, 30s cache); no uid/email/keys/body/path stored; share calls are counted for the key owner in proxyShareStatsDaily with the same buffering rules (8 calls or 60s, 240 writes/hour, distinct caller labels capped at 50) and returned as `shared` — admin ?owner=all reads the collection up to 60 docs and summarises per owner tenant (truncated flag, 30s cache)",
+        "proxy outcomes aggregated per tenant per UTC day into proxyStatsDaily/{t_…}_{YYYY-MM-DD} (calls/success/failed/blocked/attempts/fallbacks/latency totals, max latency monotonic) — buffered: one write per 8 calls or 60s, 240 writes/hour per instance, failures keep the buffer; GET /api/v1/proxy/stats reads the last 7 days (member: own tenant only, admin: all with a 60-doc read cap, 30s cache); no uid/email/keys/body/path stored; share calls are counted for the key owner in proxyShareStatsDaily with the same buffering rules (8 calls or 60s, 240 writes/hour, distinct caller labels capped at 50) and returned as `shared` — admin ?owner=all reads the collection up to 60 docs and summarises per owner tenant (truncated flag, 30s cache); /console draws gap-aware sparklines (calls / success rate / avg latency) as inline SVG from rows[] with day-over-day delta badges",
       providerLimits:
         "declared free-tier limits for providers whose values changed (Groq: 10 RPM / 100 RPD per model, org-scoped, effective 2026-12-14) — used for UI notes and to extend a 429 cooldown to the next UTC midnight when a daily quota looks exhausted; response headers stay the primary signal",
+      trend:
+        "client-side daily trend from proxyStats rows[] (calls, success rate, avg latency, fallback rate): pure inline SVG sparklines (no chart library), gaps break rate/latency lines and count as 0 calls, day-over-day delta compares the last two recorded days and reports skipped days; no extra storage reads",
     },
     providers: PROVIDER_LIST.map((provider) => ({
       id: provider.id,

@@ -2,6 +2,7 @@
 
 import { Activity, CircleAlert, RefreshCw, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
+import { ProxyStatsTrend } from "./proxy-stats-trend";
 
 interface StatsRow {
   tenant: string;
@@ -176,6 +177,7 @@ function rate(value: number | null | undefined): string {
  * 프록시 호출 요약(`proxyStatsDaily`) — 인스턴스가 바뀌어도 남는 일별 카운터.
  * 읽기 상한·캐시로 무료 읽기 한도를 지키고, 출처(몇 초 전 결과·읽은 문서 수)를 숨기지 않는다.
  * v0.2.16: 조회 기간(1·7·14·30일) 전환, 성공률·폴백률 배지, 관리자용 보관 정리(미리보기 → 실행).
+ * v0.2.17: 일별 `rows[]` 로 그리는 순수 SVG 스파크라인 + 전일 대비 증감 배지(백로그 #29).
  */
 export function ProxyStatsPanel() {
   const [data, setData] = useState<StatsPayload | null>(null);
@@ -309,6 +311,18 @@ export function ProxyStatsPanel() {
       </div>
 
       <div className="px-6 py-4">
+        {data && data.rows.length > 0 ? (
+          <ProxyStatsTrend
+            days={data.days}
+            rows={data.rows}
+            testId="proxy-stats-trend"
+            title={
+              data.scope === "all"
+                ? `최근 ${data.days}일 추이 (전체 테넌트 합산)`
+                : `최근 ${data.days}일 추이`
+            }
+          />
+        ) : null}
         {error ? (
           <p className="text-[11px] text-warn">{error}</p>
         ) : !data ? (
@@ -500,6 +514,15 @@ export function ProxyStatsPanel() {
                 </table>
               </div>
             )}
+            {data.shared.scope === "tenant" && data.shared.rows.length > 0 ? (
+              <ProxyStatsTrend
+                days={data.shared.days}
+                metrics={["calls", "successRate"]}
+                rows={data.shared.rows}
+                testId="proxy-share-trend"
+                title="공유 호출 추이 (내 키로 들어온 호출)"
+              />
+            ) : null}
             <p className="mt-1.5 text-[10px] text-muted">
               {data.shared.note}
               {data.shared.read.cached ? ` · ${Math.round(data.shared.read.ageMs / 1000)}초 전 결과` : ""}

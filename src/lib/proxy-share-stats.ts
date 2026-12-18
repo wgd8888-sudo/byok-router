@@ -140,10 +140,21 @@ export interface ShareStatsTenantSummary {
   updatedAt: number;
 }
 
+/** 관리자 전체 뷰의 일별 행 — 어느 소유 테넌트의 날짜인지 함께 담는다(표시 전용 · v0.2.18). */
+export interface ShareStatsTenantDayRow extends ShareStatsRow {
+  tenant: string;
+}
+
 export interface ShareStatsAllView {
   available: boolean;
   /** 소유 테넌트별 요약(호출 많은 순). */
   tenants: ShareStatsTenantSummary[];
+  /**
+   * 소유 테넌트별 날짜 행 — 이미 읽은 문서로 만든 값이라 추가 읽기가 없다(백로그 #33).
+   * 관리자 전체 뷰에서 테넌트를 골라 추이(스파크라인)를 그릴 때 쓴다.
+   * 테넌트 → 날짜 내림차순.
+   */
+  tenantRows: ShareStatsTenantDayRow[];
   /** 전체 합계. `callers` 는 기간 안 전체 호출자 라벨 합집합 수. */
   totals: ShareStatsTotals;
   days: number;
@@ -734,6 +745,7 @@ export async function readShareProxyStatsAll(query: ShareStatsAllQuery = {}): Pr
   const empty: ShareStatsAllView = {
     available: false,
     tenants: [],
+    tenantRows: [],
     totals: emptyShareTotals(),
     days,
     scanned: 0,
@@ -750,6 +762,7 @@ export async function readShareProxyStatsAll(query: ShareStatsAllQuery = {}): Pr
       string,
       ShareStatsTenantSummary & { latencyMsTotal: number; callerSet: Set<string> }
     >();
+    const tenantRows: ShareStatsTenantDayRow[] = [];
     const allCallers = new Set<string>();
     let capped = false;
 
@@ -760,6 +773,7 @@ export async function readShareProxyStatsAll(query: ShareStatsAllQuery = {}): Pr
       if (!tenant || !row || !allowedDays.has(row.dayKey)) continue;
       const keys = readCallerKeys(data.callerKeys);
       const docCapped = data.callersCapped === true;
+      tenantRows.push({ tenant, ...row });
 
       let summary = perTenant.get(tenant);
       if (!summary) {
@@ -829,9 +843,11 @@ export async function readShareProxyStatsAll(query: ShareStatsAllQuery = {}): Pr
     totals.callers = allCallers.size;
     totals.callersCapped = capped;
 
+    tenantRows.sort((a, b) => a.tenant.localeCompare(b.tenant) || b.dayKey.localeCompare(a.dayKey));
     const view: Omit<ShareStatsAllView, "cached" | "ageMs"> = {
       available: true,
       tenants,
+      tenantRows,
       totals,
       days,
       scanned: docs.length,

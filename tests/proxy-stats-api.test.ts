@@ -445,6 +445,63 @@ describe("공유 호출 소유자 통계(shared)", () => {
     expect(serialized).not.toContain("alice@example.com");
   });
 
+  it("관리자 전체 뷰는 소유 테넌트별 날짜 행(tenantRows)을 추가 읽기 없이 함께 준다(v0.2.18)", async () => {
+    const yesterday = daysAgoKey(1);
+    await getDocStore().put(PROXY_SHARE_STATS, shareStatsDocId(ALICE, yesterday), {
+      tenant: ALICE,
+      dayKey: yesterday,
+      calls: 4,
+      success: 4,
+      attempts: 4,
+      latencyMsTotal: 400,
+      callers: 1,
+      callerKeys: [BOB],
+      updatedAt: Date.now(),
+    });
+    await getDocStore().put(PROXY_SHARE_STATS, shareStatsDocId(ALICE, TODAY), {
+      tenant: ALICE,
+      dayKey: TODAY,
+      calls: 2,
+      success: 1,
+      attempts: 3,
+      fallbacks: 1,
+      latencyMsTotal: 600,
+      callers: 1,
+      callerKeys: [BOB],
+      updatedAt: Date.now(),
+    });
+    await getDocStore().put(PROXY_SHARE_STATS, shareStatsDocId(BOB, TODAY), {
+      tenant: BOB,
+      dayKey: TODAY,
+      calls: 1,
+      success: 0,
+      blocked: 1,
+      callers: 1,
+      callerKeys: [ALICE],
+      updatedAt: Date.now(),
+    });
+
+    const all = (await (await proxyStatsGet(get(`${STATS}?fresh=1`, adminCookie()))).json()) as StatsResponse & {
+      shared: { tenantRows?: Array<{ tenant: string; dayKey: string; calls: number; success: number; attempts: number; fallbacks: number; latencyMsAvg: number }> | null };
+    };
+    const tenantRows = all.shared?.tenantRows ?? [];
+    // 테넌트 순 → 최근 날짜 순으로 정렬, 이미 읽은 문서 수(scanned)를 늘리지 않는다.
+    expect(tenantRows.map((row) => [row.tenant, row.dayKey, row.calls])).toEqual([
+      [ALICE, TODAY, 2],
+      [ALICE, yesterday, 4],
+      [BOB, TODAY, 1],
+    ]);
+    expect(tenantRows[0]).toMatchObject({ success: 1, attempts: 3, fallbacks: 1, latencyMsAvg: 300 });
+    expect(all.shared?.read.scanned).toBeLessThanOrEqual(61);
+
+    // 테넌트 지정(owner=) 조회는 종전처럼 그 테넌트의 rows[] 만 준다(tenantRows 없음).
+    const one = (await (
+      await proxyStatsGet(get(`${STATS}?owner=${ALICE}&fresh=1`, adminCookie()))
+    ).json()) as StatsResponse & { shared: { tenantRows?: unknown; rows: Array<{ dayKey: string; calls: number }> } };
+    expect(one.shared.tenantRows).toBeNull();
+    expect(one.shared.rows.map((row) => row.calls)).toEqual([2, 4]);
+  });
+
   it("회원은 owner=all 을 보내도 본인 소유자 통계만 본다", async () => {
     await getDocStore().put(PROXY_SHARE_STATS, shareStatsDocId(ALICE, TODAY), {
       tenant: ALICE,

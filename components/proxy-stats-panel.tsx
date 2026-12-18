@@ -2,6 +2,7 @@
 
 import { Activity, CircleAlert, RefreshCw, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
+import { collectTrendTenants, filterTrendRowsByTenant } from "@/src/lib/proxy-stats-trend";
 import { ProxyStatsTrend } from "./proxy-stats-trend";
 
 interface StatsRow {
@@ -70,6 +71,8 @@ interface SharedPayload {
   days: number;
   rows: ShareStatsRow[];
   tenants: ShareTenantSummary[] | null;
+  /** 전체 뷰에서만: 소유 테넌트별 날짜 행(추가 읽기 0 · 테넌트별 추이용 v0.2.18). */
+  tenantRows?: Array<ShareStatsRow & { tenant: string }> | null;
   totals: {
     calls: number;
     success: number;
@@ -178,10 +181,13 @@ function rate(value: number | null | undefined): string {
  * 읽기 상한·캐시로 무료 읽기 한도를 지키고, 출처(몇 초 전 결과·읽은 문서 수)를 숨기지 않는다.
  * v0.2.16: 조회 기간(1·7·14·30일) 전환, 성공률·폴백률 배지, 관리자용 보관 정리(미리보기 → 실행).
  * v0.2.17: 일별 `rows[]` 로 그리는 순수 SVG 스파크라인 + 전일 대비 증감 배지(백로그 #29).
+ * v0.2.18: 접을 수 있는 접근성 요약 표(백로그 #32) · 관리자 전체 뷰 테넌트별 추이 선택(백로그 #33).
  */
 export function ProxyStatsPanel() {
   const [data, setData] = useState<StatsPayload | null>(null);
   const [days, setDays] = useState(7);
+  /** 관리자 전체 뷰에서 추이를 다시 그릴 테넌트(빈 문자열 = 전체 합산). 추가 조회 없이 행만 거른다. */
+  const [trendTenant, setTrendTenant] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [prune, setPrune] = useState<PruneResult | null>(null);
@@ -246,6 +252,22 @@ export function ProxyStatsPanel() {
 
   const totals = data?.totals;
   const rows = data?.rows ?? [];
+  // 관리자 전체 뷰 테넌트 선택지 — 실행자 통계·공유 통계의 테넌트를 중복 없이 합친다.
+  const tenantOptions = data && data.scope === "all" ? collectTrendTenants(data.tenants ?? [], data.shared?.tenants ?? []) : [];
+  const activeTenant = trendTenant && tenantOptions.includes(trendTenant) ? trendTenant : "";
+  const trendRows = activeTenant ? filterTrendRowsByTenant(rows, activeTenant) : rows;
+  const sharedAllRows =
+    data?.shared?.scope === "all"
+      ? filterTrendRowsByTenant(data.shared.tenantRows ?? [], activeTenant || null)
+      : [];
+  const executorTrendTitle =
+    data?.scope === "all"
+      ? activeTenant
+        ? `최근 ${data.days}일 추이 · ${activeTenant}`
+        : `최근 ${data.days}일 추이 (전체 테넌트 합산)`
+      : data
+        ? `최근 ${data.days}일 추이`
+        : "";
 
   return (
     <section className="mt-8 overflow-hidden rounded-3xl border border-line bg-panel" data-testid="proxy-stats">
@@ -311,16 +333,39 @@ export function ProxyStatsPanel() {
       </div>
 
       <div className="px-6 py-4">
-        {data && data.rows.length > 0 ? (
+        {data && data.scope === "all" && tenantOptions.length > 0 ? (
+          <div
+            className="mb-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px] text-muted"
+            data-testid="proxy-stats-trend-tenant-bar"
+          >
+            <label className="inline-flex items-center gap-1.5" htmlFor="proxy-stats-trend-tenant">
+              <span>테넌트별 추이</span>
+              <select
+                className="rounded-lg border border-line bg-panel px-2 py-0.5 text-[10px] text-ink"
+                data-testid="proxy-stats-trend-tenant"
+                id="proxy-stats-trend-tenant"
+                onChange={(event) => setTrendTenant(event.target.value)}
+                value={activeTenant}
+              >
+                <option value="">전체 테넌트 합산</option>
+                {tenantOptions.map((tenant) => (
+                  <option key={tenant} value={tenant}>
+                    {tenant}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <span>이미 읽은 범위의 행만 걸러 다시 그립니다(추가 저장소 읽기 없음).</span>
+          </div>
+        ) : null}
+        {data && trendRows.length > 0 ? (
           <ProxyStatsTrend
             days={data.days}
-            rows={data.rows}
+            metrics={["calls", "successRate", "latencyMsAvg"]}
+            rows={trendRows}
+            summaryMetrics={["calls", "successRate", "latencyMsAvg", "fallbackRate"]}
             testId="proxy-stats-trend"
-            title={
-              data.scope === "all"
-                ? `최근 ${data.days}일 추이 (전체 테넌트 합산)`
-                : `최근 ${data.days}일 추이`
-            }
+            title={executorTrendTitle}
           />
         ) : null}
         {error ? (
@@ -522,6 +567,18 @@ export function ProxyStatsPanel() {
                 testId="proxy-share-trend"
                 title="공유 호출 추이 (내 키로 들어온 호출)"
               />
+            ) : data.shared.scope === "all" && sharedAllRows.length > 0 ? (
+              <ProxyStatsTrend
+                days={data.shared.days}
+                metrics={["calls", "successRate"]}
+                rows={sharedAllRows}
+                testId="proxy-share-trend"
+                title={activeTenant ? `공유 호출 추이 · ${activeTenant}` : "공유 호출 추이 (전체 소유 테넌트 합산)"}
+              />
+            ) : data.shared.scope === "all" && activeTenant ? (
+              <p className="mt-2 text-[10px] text-muted" data-testid="proxy-share-trend-none">
+                선택한 테넌트({activeTenant})의 공유 호출 일별 기록이 이 기간에 없습니다.
+              </p>
             ) : null}
             <p className="mt-1.5 text-[10px] text-muted">
               {data.shared.note}

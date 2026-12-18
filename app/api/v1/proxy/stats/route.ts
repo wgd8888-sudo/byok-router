@@ -103,6 +103,8 @@ export async function GET(request: Request): Promise<Response> {
         days: sharedAll.days,
         rows: [],
         tenants: sharedAll.tenants,
+        /** 소유 테넌트별 날짜 행 — 이미 읽은 문서로 만든 값(추가 읽기 0, 테넌트별 추이용 · v0.2.18). */
+        tenantRows: sharedAll.tenantRows,
         totals: sharedAll.totals,
         read: {
           scanned: sharedAll.scanned,
@@ -122,6 +124,7 @@ export async function GET(request: Request): Promise<Response> {
         days: sharedTenant?.days ?? days,
         rows: sharedTenant?.rows ?? [],
         tenants: null,
+        tenantRows: null,
         totals: sharedTenant?.totals ?? { calls: 0, success: 0, failed: 0, blocked: 0, attempts: 0, fallbacks: 0, callers: 0, callersCapped: false },
         read: {
           scanned: sharedTenant?.scanned ?? 0,

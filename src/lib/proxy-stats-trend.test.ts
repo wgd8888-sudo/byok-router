@@ -3,8 +3,11 @@ import {
   TREND_METRIC_LABELS,
   buildSparkline,
   buildTrendSeries,
+  collectTrendTenants,
   compareTrendMetric,
+  filterTrendRowsByTenant,
   formatTrendValue,
+  summarizeTrendMetric,
   trendDayKeys,
   trendMetricValue,
   type TrendRowInput,
@@ -315,5 +318,161 @@ describe("표시 도우미", () => {
     expect(formatTrendValue("successRate", 66.66)).toBe("66.7%");
     expect(formatTrendValue("latencyMsAvg", 187.4)).toBe("187ms");
     expect(formatTrendValue("fallbackRate", null)).toBe("—");
+  });
+});
+
+describe("summarizeTrendMetric — 접근성 요약 표 한 줄(백로그 #32)", () => {
+  function series(rows: TrendRowInput[], days = 7) {
+    return buildTrendSeries(rows, { days, now: NOW });
+  }
+
+  it("최근값·이전 기록값·전일 대비·기간 최소/최대·기록일 수를 한 줄로 정리한다", () => {
+    const summary = summarizeTrendMetric(
+      series([
+        row("2026-12-15", { calls: 4, success: 2 }),
+        row("2026-12-16", { calls: 6, success: 6 }),
+        row("2026-12-17", { calls: 2, success: 1 }),
+      ]),
+      "calls",
+    );
+    expect(summary).toMatchObject({
+      metric: "calls",
+      label: "호출 수",
+      latest: 2,
+      latestDayKey: "2026-12-17",
+      latestText: "2",
+      previous: 6,
+      previousDayKey: "2026-12-16",
+      previousText: "6",
+      delta: -4,
+      deltaLabel: "전일 대비 -4회",
+      min: 2,
+      minDayKey: "2026-12-17",
+      max: 6,
+      maxDayKey: "2026-12-16",
+      recordedDays: 3,
+      valueDays: 3,
+    });
+    expect(summary.summary).toContain("호출 수: 최근 2 (12-17)");
+    expect(summary.summary).toContain("이전 6 (12-16)");
+    expect(summary.summary).toContain("전일 대비 -4회");
+    expect(summary.summary).toContain("기간 최소 2 (12-17) / 최대 6 (12-16)");
+    expect(summary.summary).toContain("기록 3일");
+  });
+
+  it("마지막 날 기록이 없으면 마지막 두 기록일을 비교하고, 최소·최대는 기록일만 센다", () => {
+    const summary = summarizeTrendMetric(
+      series([row("2026-12-14", { calls: 5 }), row("2026-12-15", { calls: 9 })], 7),
+      "calls",
+    );
+    expect(summary.latest).toBe(9);
+    expect(summary.latestDayKey).toBe("2026-12-15");
+    expect(summary.previous).toBe(5);
+    expect(summary.previousDayKey).toBe("2026-12-14");
+    expect(summary.min).toBe(5);
+    expect(summary.max).toBe(9);
+    expect(summary.recordedDays).toBe(2); // 빈 날짜 5일은 기록일 수에 넣지 않는다
+    expect(summary.deltaLabel).toBe("전일 대비 +4회");
+  });
+
+  it("비율 지표는 %·%p 로 표시하고 호출 0 인 날(null)은 최소/최대에서 건너뛴다", () => {
+    const points = series([
+      row("2026-12-15", { calls: 4, success: 4 }),
+      row("2026-12-16", { calls: 0, success: 0, attempts: 0, fallbacks: 0 }),
+      row("2026-12-17", { calls: 4, success: 2 }),
+    ]);
+    const summary = summarizeTrendMetric(points, "successRate");
+    expect(summary.latest).toBe(50);
+    expect(summary.latestText).toBe("50%");
+    expect(summary.previousText).toBe("100%"); // 12-16 은 null 이라 건너뛰고 12-15 와 비교
+    expect(summary.deltaLabel).toBe("12-15 대비 -50%p");
+    expect(summary.min).toBe(50);
+    expect(summary.max).toBe(100);
+    expect(summary.recordedDays).toBe(3); // 기록은 있는 날(호출 0)도 포함
+    expect(summary.valueDays).toBe(2);
+  });
+
+  it("기록이 1일뿐이면 이전 기록값은 —, 최소=최대, 비교 문구 그대로", () => {
+    const summary = summarizeTrendMetric(series([row("2026-12-17", { calls: 3, latencyMsAvg: 180 })]), "latencyMsAvg");
+    expect(summary).toMatchObject({
+      latest: 180,
+      latestText: "180ms",
+      previous: null,
+      previousText: "—",
+      min: 180,
+      max: 180,
+      recordedDays: 1,
+      valueDays: 1,
+    });
+    expect(summary.deltaLabel).toBe("12-17 기록 · 비교할 이전 기록 없음");
+  });
+
+  it("기록이 없으면 모든 값이 null 에 가깝고 '기록 없음' 문구", () => {
+    const summary = summarizeTrendMetric(series([]), "calls");
+    expect(summary).toMatchObject({
+      latest: null,
+      latestText: "—",
+      previous: null,
+      previousText: "—",
+      deltaLabel: "기록 없음",
+      min: null,
+      max: null,
+      minText: "—",
+      maxText: "—",
+      recordedDays: 0,
+      valueDays: 0,
+      summary: "호출 수: 기록 없음",
+    });
+  });
+
+  it("폴백률은 분모가 시도 수라 시도 0 인 날은 값이 null 이다", () => {
+    const summary = summarizeTrendMetric(
+      series([
+        row("2026-12-16", { calls: 2, attempts: 4, fallbacks: 1 }),
+        row("2026-12-17", { calls: 2, attempts: 2, fallbacks: 2 }),
+      ]),
+      "fallbackRate",
+    );
+    expect(summary.latest).toBe(100);
+    expect(summary.previous).toBe(25);
+    expect(summary.deltaLabel).toBe("전일 대비 +75%p");
+    expect(summary.label).toBe("폴백률");
+  });
+});
+
+describe("테넌트별 추이 필터(백로그 #33)", () => {
+  const rows: TrendRowInput[] = [
+    { tenant: "t_aaaaaaaaaaaa", dayKey: "2026-12-16", calls: 3 },
+    { tenant: "t_aaaaaaaaaaaa", dayKey: "2026-12-17", calls: 5 },
+    { tenant: "t_bbbbbbbbbbbb", dayKey: "2026-12-17", calls: 9 },
+  ];
+
+  it("테넌트를 고르면 그 행만 남기고 다른 테넌트·테넌트 없는 행은 빠진다", () => {
+    expect(filterTrendRowsByTenant(rows, "t_aaaaaaaaaaaa").map((row) => row.calls)).toEqual([3, 5]);
+    expect(filterTrendRowsByTenant(rows, "t_bbbbbbbbbbbb").map((row) => row.calls)).toEqual([9]);
+    expect(filterTrendRowsByTenant(rows, "t_cccccccccccc")).toEqual([]);
+  });
+
+  it("테넌트가 비면 합산을 위해 전체 행을 그대로 돌려준다", () => {
+    expect(filterTrendRowsByTenant(rows, "")).toHaveLength(3);
+    expect(filterTrendRowsByTenant(rows, null)).toHaveLength(3);
+    expect(filterTrendRowsByTenant([], "t_aaaaaaaaaaaa")).toEqual([]);
+  });
+
+  it("합산 결과는 테넌트 선택과 무관하게 같은 날을 더해 준다(이미 읽은 행만으로)", () => {
+    const merged = buildTrendSeries(filterTrendRowsByTenant(rows, null), { days: 1, now: NOW });
+    expect(merged[0]).toMatchObject({ recorded: true, calls: 14 });
+    const one = buildTrendSeries(filterTrendRowsByTenant(rows, "t_aaaaaaaaaaaa"), { days: 1, now: NOW });
+    expect(one[0]).toMatchObject({ recorded: true, calls: 5 });
+  });
+
+  it("선택지 목록은 실행자·공유 테넌트를 중복 없이 정렬해 합친다", () => {
+    expect(
+      collectTrendTenants(
+        [{ tenant: "t_bbbbbbbbbbbb" }, { tenant: "t_aaaaaaaaaaaa" }],
+        [{ tenant: "t_aaaaaaaaaaaa" }, { tenant: "t_cccccccccccc" }, null],
+      ),
+    ).toEqual(["t_aaaaaaaaaaaa", "t_bbbbbbbbbbbb", "t_cccccccccccc"]);
+    expect(collectTrendTenants(null, undefined, [{ tenant: "" }])).toEqual([]);
   });
 });

@@ -22,6 +22,8 @@ export type TrendMetric = "calls" | "successRate" | "latencyMsAvg" | "fallbackRa
 /** 일별 통계 행에서 추이에 필요한 필드(저장소 타입과 구조적으로 호환). */
 export interface TrendRowInput {
   dayKey: string;
+  /** 관리자 전체 뷰의 행이면 어느 테넌트인지(테넌트별 추이 필터용 · 백로그 #33). */
+  tenant?: string;
   calls?: number;
   success?: number;
   failed?: number;
@@ -415,4 +417,138 @@ export function compareTrendMetric(points: TrendPoint[], metric: TrendMetric = "
     consecutive,
     label: direction === "flat" ? `${prefix} 변화 없음` : `${prefix} ${signed(metric, delta)}`,
   };
+}
+
+/**
+ * 지표 하나의 **요약 표 한 줄**(백로그 #32 · v0.2.18).
+ * 스파크라인은 그림·aria-label 뿐이라 값 자체를 복사하거나 수치를 대조할 수 없다.
+ * 이 구조가 최근값·이전 기록값·전일 대비·기간 내 최소/최대·기록일 수를 한 줄로 담아
+ * 접을 수 있는 `<details>` 표의 원천이 된다.
+ */
+export interface TrendMetricSummary {
+  metric: TrendMetric;
+  /** 지표 이름(예: 호출 수). */
+  label: string;
+  /** 마지막 기록일의 값(모르는 값은 null). */
+  latest: number | null;
+  latestDayKey: string | null;
+  latestText: string;
+  /** 그 직전 기록일의 값(기록이 1일뿐이면 null). */
+  previous: number | null;
+  previousDayKey: string | null;
+  previousText: string;
+  delta: number | null;
+  changePct: number | null;
+  direction: TrendDirection;
+  improved: boolean | null;
+  /** 전일 대비 문구(compareTrendMetric.label 과 같다). */
+  deltaLabel: string;
+  /** 기간 안 **기록이 있는 날**의 최소·최대(모르는 값 null 은 제외). */
+  min: number | null;
+  minDayKey: string | null;
+  minText: string;
+  max: number | null;
+  maxDayKey: string | null;
+  maxText: string;
+  /** 기록이 있는 날짜 수(값이 null 인 날도 기록일에는 포함). */
+  recordedDays: number;
+  /** 실제로 값을 계산할 수 있었던 날짜 수. */
+  valueDays: number;
+  /** 화면·스크린리더·복사용 한 줄 문구. */
+  summary: string;
+}
+
+/**
+ * 시계열 하나에서 지표 하나의 요약을 만든다. **순수 함수**.
+ * 최소·최대는 기록 없는 빈 날짜(호출 수만 0으로 보는 칸)를 섞지 않고 **기록일 기준**으로 센다.
+ */
+export function summarizeTrendMetric(points: TrendPoint[], metric: TrendMetric): TrendMetricSummary {
+  const list = Array.isArray(points) ? points : [];
+  const delta = compareTrendMetric(list, metric);
+  const label = TREND_METRIC_LABELS[metric];
+
+  let recordedDays = 0;
+  let valueDays = 0;
+  let min: number | null = null;
+  let minDayKey: string | null = null;
+  let max: number | null = null;
+  let maxDayKey: string | null = null;
+
+  for (const point of list) {
+    if (!point || !point.recorded) continue;
+    recordedDays += 1;
+    const value = trendMetricValue(point, metric);
+    if (typeof value !== "number" || !Number.isFinite(value)) continue;
+    valueDays += 1;
+    if (min === null || value < min) {
+      min = value;
+      minDayKey = point.dayKey;
+    }
+    if (max === null || value > max) {
+      max = value;
+      maxDayKey = point.dayKey;
+    }
+  }
+
+  const latestText = formatTrendValue(metric, delta.current);
+  const previousText = delta.previous === null ? "—" : formatTrendValue(metric, delta.previous);
+  const minText = formatTrendValue(metric, min);
+  const maxText = formatTrendValue(metric, max);
+  const day = (key: string | null) => (key ? ` (${key.slice(5)})` : "");
+  const summary =
+    recordedDays === 0
+      ? `${label}: 기록 없음`
+      : `${label}: 최근 ${latestText}${day(delta.currentDayKey)} · 이전 ${previousText}${day(delta.previousDayKey)} · ` +
+        `${delta.label} · 기간 최소 ${minText}${day(minDayKey)} / 최대 ${maxText}${day(maxDayKey)} · 기록 ${recordedDays}일`;
+
+  return {
+    metric,
+    label,
+    latest: delta.current,
+    latestDayKey: delta.currentDayKey,
+    latestText,
+    previous: delta.previous,
+    previousDayKey: delta.previousDayKey,
+    previousText,
+    delta: delta.delta,
+    changePct: delta.changePct,
+    direction: delta.direction,
+    improved: delta.improved,
+    deltaLabel: delta.label,
+    min,
+    minDayKey,
+    minText,
+    max,
+    maxDayKey,
+    maxText,
+    recordedDays,
+    valueDays,
+    summary,
+  };
+}
+
+/**
+ * 관리자 전체 뷰의 행들에서 한 테넌트의 행만 고른다(백로그 #33). **순수 함수**.
+ * 이미 응답에 들어 있는 `rows[]`·`tenantRows[]` 만 거르므로 추가 API 호출·저장소 읽기가 없다.
+ * `tenant` 가 비었으면 합산을 위해 전체 행을 그대로 돌려준다.
+ */
+export function filterTrendRowsByTenant(rows: TrendRowInput[], tenant?: string | null): TrendRowInput[] {
+  const list = Array.isArray(rows) ? rows : [];
+  if (!tenant) return list;
+  return list.filter((row) => row && row.tenant === tenant);
+}
+
+/**
+ * 테넌트 선택지 — 실행자 통계·공유 통계의 테넌트 목록을 중복 없이 합친다(정렬). **순수 함수**.
+ */
+export function collectTrendTenants(
+  ...lists: Array<Array<{ tenant?: string | null } | null | undefined> | null | undefined>
+): string[] {
+  const found = new Set<string>();
+  for (const list of lists) {
+    for (const item of Array.isArray(list) ? list : []) {
+      if (item && typeof item.tenant === "string" && item.tenant) found.add(item.tenant);
+    }
+  }
+  return [...found].sort();
 }

@@ -144,13 +144,17 @@ export async function GET(): Promise<Response> {
         deleteCap: STATS_RETENTION_DELETE_CAP,
         collections: [...STATS_RETENTION_COLLECTIONS],
       },
-      /** 추이 시각화 — 클라이언트가 `rows[]` 로 그리는 순수 SVG(v0.2.17). */
+      /** 추이 시각화 — 클라이언트가 `rows[]` 로 그리는 순수 SVG(v0.2.17) + 접근성 표·테넌트별 전환(v0.2.18). */
       trend: {
         source: "/api/v1/proxy/stats → rows[] (client-side, no extra reads)",
         chart: "inline SVG sparkline (no chart library, 0 cost)",
         metrics: ["calls", "successRate", "latencyMsAvg", "fallbackRate"],
         delta: "last two recorded days — gap-aware, %p for rates, ms for latency",
         emptyState: "0일 기록 → 빈 상태 문구 · 1일 기록 → 점 + 비교할 이전 기록 없음",
+        accessibleTable:
+          "collapsible <details> + <table> per metric: latest · previous · day-over-day delta · period min/max · recorded days (screen-reader friendly, copyable)",
+        tenantDrilldown:
+          "admin owner=all view → select a tenant to re-render executor (rows[]) and shared (shared.tenantRows[]) trends from already-read rows; no extra Firestore reads, 60-doc read cap and 30s cache unchanged",
         note: "기록 없는 날짜는 성공률·지연 선을 끊고(모름), 호출 수는 0 으로 본다. 표시 전용이라 저장소 읽기를 더 하지 않습니다.",
       },
       /** 키 소유자 관점 공유 호출 요약(별도 컬렉션). */
@@ -245,7 +249,7 @@ export async function GET(): Promise<Response> {
       providerLimits:
         "declared free-tier limits for providers whose values changed (Groq: 10 RPM / 100 RPD per model, org-scoped, effective 2026-12-14) — used for UI notes and to extend a 429 cooldown to the next UTC midnight when a daily quota looks exhausted; response headers stay the primary signal",
       trend:
-        "client-side daily trend from proxyStats rows[] (calls, success rate, avg latency, fallback rate): pure inline SVG sparklines (no chart library), gaps break rate/latency lines and count as 0 calls, day-over-day delta compares the last two recorded days and reports skipped days; no extra storage reads",
+        "client-side daily trend from proxyStats rows[] (calls, success rate, avg latency, fallback rate): pure inline SVG sparklines (no chart library), gaps break rate/latency lines and count as 0 calls, day-over-day delta compares the last two recorded days and reports skipped days; no extra storage reads; a collapsible <details>/<table> summary lists latest, previous, delta, period min/max and recorded days per metric; admin all view can drill into a single tenant's executor and shared trends from the already-read rows (shared.tenantRows, no extra reads)",
     },
     providers: PROVIDER_LIST.map((provider) => ({
       id: provider.id,

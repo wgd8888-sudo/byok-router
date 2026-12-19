@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { GET as healthGet } from "@/app/api/health/route";
 import { GET as proxyStatsGet } from "@/app/api/v1/proxy/stats/route";
 import { POST as prunePost } from "@/app/api/v1/proxy/stats/prune/route";
 import { POST as proxyPost } from "@/app/api/v1/proxy/route";
@@ -24,8 +25,13 @@ import {
 } from "@/src/lib/proxy-stats";
 import { resetRepositoryForTests } from "@/src/lib/repository";
 import { issueUserSession } from "@/src/lib/session-user";
+import {
+  STATS_PRUNE_AUTOMATION_ACTOR,
+  STATS_PRUNE_TOKEN_ENV,
+  STATS_PRUNE_TOKEN_HEADER,
+} from "@/src/lib/prune-automation";
 
-const ENV_KEYS = ["BYOK_ADMIN_PASSWORD", "BYOK_SESSION_SECRET", "BYOK_INSECURE_COOKIES"] as const;
+const ENV_KEYS = ["BYOK_ADMIN_PASSWORD", "BYOK_SESSION_SECRET", "BYOK_INSECURE_COOKIES", STATS_PRUNE_TOKEN_ENV] as const;
 const savedEnv: Record<string, string | undefined> = {};
 
 const ALICE = auditActorLabel("u_alice");
@@ -44,6 +50,7 @@ beforeEach(() => {
   process.env.BYOK_ADMIN_PASSWORD = "test-admin-password";
   process.env.BYOK_SESSION_SECRET = "test-session-secret-xyz";
   process.env.BYOK_INSECURE_COOKIES = "1";
+  delete process.env[STATS_PRUNE_TOKEN_ENV];
   resetRepositoryForTests();
   resetDocStoreForTests();
   resetProxyStatsForTests();
@@ -74,6 +81,15 @@ function post(url: string, body: unknown, cookie?: string): Request {
   return new Request(url, {
     method: "POST",
     headers: { "content-type": "application/json", ...(cookie ? { cookie } : {}) },
+    body: JSON.stringify(body),
+  });
+}
+
+/** 헤더를 더해 정리 요청을 만든다(자동 정리 토큰 시험용). */
+function postWithHeaders(url: string, body: unknown, headers: Record<string, string>, cookie?: string): Request {
+  return new Request(url, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...headers, ...(cookie ? { cookie } : {}) },
     body: JSON.stringify(body),
   });
 }
@@ -735,5 +751,164 @@ describe("POST /api/v1/proxy/stats/prune — 보관 정리(v0.2.16)", () => {
     expect(after.read.cached).toBe(false);
     expect(after.rows.every((row) => row.dayKey !== daysAgo(60))).toBe(true);
     expect(after.rows.some((row) => row.dayKey === TODAY)).toBe(true);
+  });
+});
+
+describe("POST /api/v1/proxy/stats/prune — 자동 정리 토큰(v0.2.19 · 백로그 #30)", () => {
+  const PRUNE = "http://localhost/api/v1/proxy/stats/prune";
+  const TOKEN = "smoke-prune-token-0123456789abcdef"; // 35자
+  const daysAgo = daysAgoKey;
+
+  interface AutomationPruneResponse {
+    ok: boolean;
+    dryRun: boolean;
+    via: "session" | "automation";
+    retention: { days: number; cutoffDayKey: string; today: string };
+    collections: Array<{ collection: string; scanned: number; candidates: number; deleted: number }>;
+    totals: { candidates: number; selected: number; deleted: number; failed: number; more: boolean };
+    message: string;
+  }
+
+  it("환경변수 미설정이면 토큰 헤더만으로는 401 이고 아무것도 지우지 않는다(비활성 유지)", async () => {
+    await seedStats(ALICE, daysAgo(60), 3);
+    const response = await prunePost(postWithHeaders(PRUNE, {}, { authorization: `Bearer ${TOKEN}` }));
+    expect(response.status).toBe(401);
+    expect(await getDocStore().get(PROXY_STATS, proxyStatsDocId(ALICE, daysAgo(60)))).not.toBeNull();
+  });
+
+  it("24자 미만 환경변수는 설정으로 치지 않아 토큰 경로가 비활성화된다", async () => {
+    process.env[STATS_PRUNE_TOKEN_ENV] = "too-short-token";
+    await seedStats(ALICE, daysAgo(60), 3);
+    const response = await prunePost(
+      postWithHeaders(PRUNE, {}, { authorization: "Bearer too-short-token" }),
+    );
+    expect(response.status).toBe(401);
+    expect(await getDocStore().get(PROXY_STATS, proxyStatsDocId(ALICE, daysAgo(60)))).not.toBeNull();
+  });
+
+  it("유효한 Bearer 토큰은 관리자 세션 없이 정리를 실행한다(via automation · 감사 라벨 분리 · 토큰 미노출)", async () => {
+    process.env[STATS_PRUNE_TOKEN_ENV] = TOKEN;
+    await seedStats(ALICE, daysAgo(60), 3);
+    await seedStats(ALICE, daysAgo(3), 2);
+
+    const response = await prunePost(
+      postWithHeaders(PRUNE, {}, { authorization: `Bearer ${TOKEN}` }),
+    );
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toContain("no-store");
+    const data = (await response.json()) as AutomationPruneResponse;
+    expect(data.ok).toBe(true);
+    expect(data.via).toBe("automation");
+    expect(data.dryRun).toBe(false);
+    expect(data.retention.days).toBe(30);
+    expect(data.totals.deleted).toBe(1);
+    expect(await getDocStore().get(PROXY_STATS, proxyStatsDocId(ALICE, daysAgo(60)))).toBeNull();
+    expect(await getDocStore().get(PROXY_STATS, proxyStatsDocId(ALICE, daysAgo(3)))).not.toBeNull();
+
+    // 응답에 토큰·uid·이메일 원문이 없다.
+    const serialized = JSON.stringify(data);
+    expect(serialized).not.toContain(TOKEN);
+    expect(serialized).not.toContain("u_alice");
+    expect(serialized).not.toContain("alice@example.com");
+
+    // 감사에는 자동 토큰 전용 라벨과 "자동 토큰" 표시가 남고 토큰은 없다.
+    const entry = listAudit(50).find((item) => item.event === "stats.prune");
+    expect(entry?.actor).toBe(STATS_PRUNE_AUTOMATION_ACTOR);
+    expect(entry?.actor).toMatch(/^t_[a-f0-9]{12}$/);
+    expect(entry?.note).toContain("자동 토큰");
+    expect(entry?.note).toContain("삭제 1건");
+    expect(JSON.stringify(entry)).not.toContain(TOKEN);
+  });
+
+  it("x-byok-prune-token 대체 헤더 + dryRun 미리보기는 지우지 않고 후보만 알린다", async () => {
+    process.env[STATS_PRUNE_TOKEN_ENV] = TOKEN;
+    await seedStats(ALICE, daysAgo(60), 3);
+
+    const response = await prunePost(
+      postWithHeaders(PRUNE, { dryRun: true }, { [STATS_PRUNE_TOKEN_HEADER]: TOKEN }),
+    );
+    expect(response.status).toBe(200);
+    const data = (await response.json()) as AutomationPruneResponse;
+    expect(data.via).toBe("automation");
+    expect(data.dryRun).toBe(true);
+    expect(data.totals.candidates).toBe(1);
+    expect(data.totals.deleted).toBe(0);
+    expect(await getDocStore().get(PROXY_STATS, proxyStatsDocId(ALICE, daysAgo(60)))).not.toBeNull();
+  });
+
+  it("틀린 토큰은 401 invalid_prune_token 이고 지우지 않는다", async () => {
+    process.env[STATS_PRUNE_TOKEN_ENV] = TOKEN;
+    await seedStats(ALICE, daysAgo(60), 3);
+
+    const response = await prunePost(
+      postWithHeaders(PRUNE, {}, { authorization: `Bearer ${'w'.repeat(TOKEN.length)}` }),
+    );
+    expect(response.status).toBe(401);
+    const data = (await response.json()) as { error: { code: string; message: string } };
+    expect(data.error.code).toBe("invalid_prune_token");
+    expect(JSON.stringify(data)).not.toContain(TOKEN);
+    expect(await getDocStore().get(PROXY_STATS, proxyStatsDocId(ALICE, daysAgo(60)))).not.toBeNull();
+  });
+
+  it("토큰 경로도 보관 기간 클램프와 삭제 상한 20건은 그대로 지킨다", async () => {
+    process.env[STATS_PRUNE_TOKEN_ENV] = TOKEN;
+    for (let index = 0; index < 25; index += 1) {
+      await seedStats(ALICE, daysAgo(40 + index), 1);
+    }
+    const response = await prunePost(
+      postWithHeaders(PRUNE, { retentionDays: 1 }, { authorization: `Bearer ${TOKEN}` }),
+    );
+    const data = (await response.json()) as AutomationPruneResponse;
+    expect(response.status).toBe(200);
+    // 1 → 7일로 클램프되어 40일 전 문서들은 여전히 만료, 상한 20건만 지운다.
+    expect(data.retention.days).toBe(7);
+    expect(data.totals.deleted).toBe(20);
+    expect(data.totals.more).toBe(true);
+  });
+
+  it("관리자 세션 경로는 그대로 동작하고 via session 으로 구분된다", async () => {
+    process.env[STATS_PRUNE_TOKEN_ENV] = TOKEN;
+    await seedStats(ALICE, daysAgo(60), 3);
+    const response = await prunePost(post(PRUNE, {}, adminCookie()));
+    expect(response.status).toBe(200);
+    const data = (await response.json()) as AutomationPruneResponse;
+    expect(data.via).toBe("session");
+    expect(data.totals.deleted).toBe(1);
+    const entry = listAudit(50).find((item) => item.event === "stats.prune");
+    expect(entry?.actor).not.toBe(STATS_PRUNE_AUTOMATION_ACTOR);
+    expect(entry?.note).not.toContain("자동 토큰");
+  });
+
+  it("통계·health 가 자동 정리 토큰 설정 여부만 알리고 토큰 값은 싣지 않는다", async () => {
+    // 미설정 상태.
+    const statsOff = (await (
+      await proxyStatsGet(get(`${STATS}?fresh=1`, adminCookie()))
+    ).json()) as StatsResponse & { retention?: { automation?: { enabled: boolean; envVar: string } } };
+    expect(statsOff.retention?.automation).toMatchObject({ enabled: false, envVar: STATS_PRUNE_TOKEN_ENV });
+    const healthOff = (await (await healthGet()).json()) as {
+      version: string;
+      proxyStats: { pruneAutomation: { configured: boolean; envVar: string; header: string } };
+      features: { pruneAutomation: string };
+    };
+    expect(healthOff.version).toBe("0.2.19");
+    expect(healthOff.proxyStats.pruneAutomation.configured).toBe(false);
+    expect(healthOff.proxyStats.pruneAutomation.envVar).toBe(STATS_PRUNE_TOKEN_ENV);
+    expect(healthOff.features.pruneAutomation).toContain("Authorization: Bearer");
+
+    // 설정 상태 — 어느 응답에도 토큰 원문은 없다.
+    process.env[STATS_PRUNE_TOKEN_ENV] = TOKEN;
+    const statsOnResponse = await proxyStatsGet(get(`${STATS}?fresh=1`, adminCookie()));
+    const statsOn = (await statsOnResponse.json()) as StatsResponse & {
+      retention?: { automation?: { enabled: boolean; header: string } };
+    };
+    expect(statsOn.retention?.automation).toMatchObject({ enabled: true, header: STATS_PRUNE_TOKEN_HEADER });
+    const healthOnResponse = await healthGet();
+    const healthOn = (await healthOnResponse.json()) as {
+      proxyStats: { pruneAutomation: { configured: boolean; actor: string } };
+    };
+    expect(healthOn.proxyStats.pruneAutomation.configured).toBe(true);
+    expect(healthOn.proxyStats.pruneAutomation.actor).toBe(STATS_PRUNE_AUTOMATION_ACTOR);
+    expect(JSON.stringify(statsOn)).not.toContain(TOKEN);
+    expect(JSON.stringify(healthOn)).not.toContain(TOKEN);
   });
 });

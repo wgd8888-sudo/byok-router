@@ -44,6 +44,14 @@ import {
   STATS_RETENTION_MIN_DAYS,
   STATS_RETENTION_SCAN_CAP,
 } from "@/src/lib/stats-retention";
+import {
+  STATS_PRUNE_AUTOMATION_ACTOR,
+  STATS_PRUNE_AUTOMATION_NOTE,
+  STATS_PRUNE_TOKEN_ENV,
+  STATS_PRUNE_TOKEN_HEADER,
+  STATS_PRUNE_TOKEN_MIN_LENGTH,
+  pruneAutomationConfigured,
+} from "@/src/lib/prune-automation";
 import { PROVIDER_FREE_LIMITS, describeFreeLimit } from "@/src/lib/provider-limits";
 import { CATEGORY_META, CATEGORY_ORDER, PROVIDER_LIST } from "@/src/lib/providers";
 import { firestoreConfigured, firestoreCredentialMode, firestoreLastError } from "@/src/lib/repository";
@@ -138,11 +146,21 @@ export async function GET(): Promise<Response> {
       /** 보관 정책 — 오래된 날짜 문서 정리(v0.2.16). */
       retentionDays: STATS_RETENTION_DEFAULT_DAYS,
       retentionRange: { minDays: STATS_RETENTION_MIN_DAYS, maxDays: STATS_RETENTION_MAX_DAYS },
-      pruneApi: "/api/v1/proxy/stats/prune (POST, admin only, dryRun preview)",
+      pruneApi: "/api/v1/proxy/stats/prune (POST — admin session, or Authorization: Bearer with BYOK_STATS_PRUNE_TOKEN)",
       pruneLimits: {
         scanCap: STATS_RETENTION_SCAN_CAP,
         deleteCap: STATS_RETENTION_DELETE_CAP,
         collections: [...STATS_RETENTION_COLLECTIONS],
+      },
+      /** 자동 정리 토큰(v0.2.19) — 환경변수 미설정이면 비활성화. 설정 여부만 알리고 토큰 값은 싣지 않는다. */
+      pruneAutomation: {
+        api: "/api/v1/proxy/stats/prune (POST)",
+        envVar: STATS_PRUNE_TOKEN_ENV,
+        header: `Authorization: Bearer <token> | ${STATS_PRUNE_TOKEN_HEADER}`,
+        configured: pruneAutomationConfigured(),
+        minTokenLength: STATS_PRUNE_TOKEN_MIN_LENGTH,
+        actor: STATS_PRUNE_AUTOMATION_ACTOR,
+        note: STATS_PRUNE_AUTOMATION_NOTE,
       },
       /** 추이 시각화 — 클라이언트가 `rows[]` 로 그리는 순수 SVG(v0.2.17) + 접근성 표·테넌트별 전환(v0.2.18). */
       trend: {
@@ -250,6 +268,8 @@ export async function GET(): Promise<Response> {
         "declared free-tier limits for providers whose values changed (Groq: 10 RPM / 100 RPD per model, org-scoped, effective 2026-12-14) — used for UI notes and to extend a 429 cooldown to the next UTC midnight when a daily quota looks exhausted; response headers stay the primary signal",
       trend:
         "client-side daily trend from proxyStats rows[] (calls, success rate, avg latency, fallback rate): pure inline SVG sparklines (no chart library), gaps break rate/latency lines and count as 0 calls, day-over-day delta compares the last two recorded days and reports skipped days; no extra storage reads; a collapsible <details>/<table> summary lists latest, previous, delta, period min/max and recorded days per metric; admin all view can drill into a single tenant's executor and shared trends from the already-read rows (shared.tenantRows, no extra reads)",
+      pruneAutomation:
+        "scheduled stats prune via a dedicated token: POST /api/v1/proxy/stats/prune with Authorization: Bearer <BYOK_STATS_PRUNE_TOKEN> (or x-byok-prune-token) — disabled unless the env var is set (24+ chars), constant-time sha256 compare, same retention clamp and scan 40 / delete 20 caps as the admin session path, audited as stats.prune with a separate actor label, token never echoed or logged",
     },
     providers: PROVIDER_LIST.map((provider) => ({
       id: provider.id,

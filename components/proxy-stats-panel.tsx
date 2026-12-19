@@ -137,13 +137,22 @@ interface StatsPayload {
     maxDays?: number;
   };
   /** 보관 정책(일별 통계 TTL). */
-  retention?: { days: number; minDays: number; maxDays: number; pruneApi: string };
+  retention?: {
+    days: number;
+    minDays: number;
+    maxDays: number;
+    pruneApi: string;
+    /** 자동 정리 토큰(v0.2.19) — 설정 여부만 내려온다(토큰 값 없음). */
+    automation?: { enabled: boolean; envVar: string; header: string; minTokenLength: number };
+  };
   note: string;
 }
 
 interface PruneResult {
   ok: boolean;
   dryRun: boolean;
+  /** 이 실행을 인증한 경로(v0.2.19) — 관리자 세션 또는 자동 정리 토큰. */
+  via?: "session" | "automation";
   retention: { days: number; cutoffDayKey: string; today: string };
   limits: { scanCap: number; deleteCap: number };
   collections: Array<{
@@ -182,6 +191,7 @@ function rate(value: number | null | undefined): string {
  * v0.2.16: 조회 기간(1·7·14·30일) 전환, 성공률·폴백률 배지, 관리자용 보관 정리(미리보기 → 실행).
  * v0.2.17: 일별 `rows[]` 로 그리는 순수 SVG 스파크라인 + 전일 대비 증감 배지(백로그 #29).
  * v0.2.18: 접을 수 있는 접근성 요약 표(백로그 #32) · 관리자 전체 뷰 테넌트별 추이 선택(백로그 #33).
+ * v0.2.19: 자동 정리 토큰 설정 여부 안내(백로그 #30) · 자동 토큰 실행 결과 표시.
  */
 export function ProxyStatsPanel() {
   const [data, setData] = useState<StatsPayload | null>(null);
@@ -619,10 +629,16 @@ export function ProxyStatsPanel() {
               </div>
             </div>
             {pruneError ? <p className="mt-1 text-[10px] text-warn">{pruneError}</p> : null}
+            <p className="mt-1 text-[10px] text-muted" data-testid="proxy-stats-prune-automation">
+              {data.retention?.automation?.enabled
+                ? `자동 정리 토큰 설정됨(${data.retention.automation.envVar}) — 외부 스케줄러가 Authorization: Bearer 또는 ${data.retention.automation.header} 헤더로 POST /api/v1/proxy/stats/prune 을 호출할 수 있습니다.`
+                : `자동 정리 토큰 미설정 — ${data.retention?.automation?.envVar ?? "BYOK_STATS_PRUNE_TOKEN"}(${data.retention?.automation?.minTokenLength ?? 24}자 이상)을 설정하면 외부 스케줄러가 토큰으로 정리할 수 있습니다.`}
+            </p>
             {prune ? (
               <div className="mt-1.5 space-y-0.5 text-[10px] text-muted" data-testid="proxy-stats-prune-result">
                 <p>
-                  {prune.dryRun ? "미리보기" : "실행 결과"} · 보관 {prune.retention.days}일 · 기준일{" "}
+                  {prune.dryRun ? "미리보기" : "실행 결과"}
+                  {prune.via === "automation" ? " · 자동 토큰" : ""} · 보관 {prune.retention.days}일 · 기준일{" "}
                   {prune.retention.cutoffDayKey} 이전 문서
                   {prune.totals.available ? "" : " · 저장소 일부 읽기 실패"}
                 </p>

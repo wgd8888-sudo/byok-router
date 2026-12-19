@@ -27,6 +27,12 @@ import {
   STATS_RETENTION_MAX_DAYS,
   STATS_RETENTION_MIN_DAYS,
 } from "@/src/lib/stats-retention";
+import {
+  STATS_PRUNE_TOKEN_ENV,
+  STATS_PRUNE_TOKEN_HEADER,
+  STATS_PRUNE_TOKEN_MIN_LENGTH,
+  pruneAutomationConfigured,
+} from "@/src/lib/prune-automation";
 import { requirePrincipal } from "@/src/lib/session-user";
 
 export const dynamic = "force-dynamic";
@@ -182,6 +188,13 @@ export async function GET(request: Request): Promise<Response> {
       minDays: STATS_RETENTION_MIN_DAYS,
       maxDays: STATS_RETENTION_MAX_DAYS,
       pruneApi: "/api/v1/proxy/stats/prune",
+      /** 자동 정리 토큰(v0.2.19) — 설정 여부·이름만 알리고 토큰 값은 절대 싣지 않는다. */
+      automation: {
+        enabled: pruneAutomationConfigured(),
+        envVar: STATS_PRUNE_TOKEN_ENV,
+        header: STATS_PRUNE_TOKEN_HEADER,
+        minTokenLength: STATS_PRUNE_TOKEN_MIN_LENGTH,
+      },
     },
     note:
       view.available

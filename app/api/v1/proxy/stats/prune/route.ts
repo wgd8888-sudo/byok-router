@@ -2,6 +2,7 @@ import { appendAudit, auditActorLabel } from "@/src/lib/audit";
 import { jsonError, jsonOk } from "@/src/lib/http";
 import { invalidateShareStatsCache } from "@/src/lib/proxy-share-stats";
 import { invalidateProxyStatsCache } from "@/src/lib/proxy-stats";
+import { STATS_PRUNE_AUTOMATION_ACTOR, verifyPruneToken } from "@/src/lib/prune-automation";
 import { requirePrincipal } from "@/src/lib/session-user";
 import {
   STATS_RETENTION_DEFAULT_DAYS,
@@ -17,6 +18,12 @@ export const dynamic = "force-dynamic";
  * POST /api/v1/proxy/stats/prune
  *
  * 일별 통계(`proxyStatsDaily`·`proxyShareStatsDaily`)에서 **보관 기간이 지난 날짜 문서**를 정리한다.
+ *  - **관리자 세션 또는 자동 정리 토큰(v0.2.19 · 백로그 #30)**:
+ *    · 관리자 쿠키 세션 → 실행(`via: "session"`).
+ *    · 환경변수 `BYOK_STATS_PRUNE_TOKEN`(24자 이상)이 설정된 경우에만,
+ *      `Authorization: Bearer <토큰>` 또는 `x-byok-prune-token` 헤더의 토큰을 받아
+ *      같은 정리를 실행한다(`via: "automation"`). 미설정이면 토큰 경로는 완전히 비활성화된다.
+ *      잘못된 토큰은 401 `invalid_prune_token`(아무것도 지우지 않음). 토큰 원문은 응답·감사에 없다.
  *  - **관리자 전용**: 비로그인 401, 일반 회원 403. (남의 테넌트 통계를 지울 수 있는 일은 관리자만.)
  *  - 본문(JSON, 선택): `{ "retentionDays": 30, "dryRun": true }`
  *    `retentionDays` 는 기본 30일, 7~90일로 클램프된다(값이 없거나 이상해도 400 이 아니라 기본값).
@@ -24,14 +31,35 @@ export const dynamic = "force-dynamic";
  *  - 무료 한도 보호: 한 번 호출당 컬렉션별 스캔 40건·삭제 20건까지만. 남으면 `more: true` 로 알리고
  *    다음 호출이 이어받는다(오래된 날짜부터).
  *  - 감사 로그에는 `stats.prune` 이벤트로 **테넌트 라벨과 건수만** 남긴다(uid·키 원문 없음).
+ *    자동 토큰 실행은 별도 라벨(`STATS_PRUNE_AUTOMATION_ACTOR`)과 "자동 토큰" 표시로 구분한다.
  */
 export async function POST(request: Request): Promise<Response> {
-  const guard = await requirePrincipal(request);
-  if ("response" in guard) return guard.response;
+  // 자동 정리 토큰(v0.2.19) — 환경변수가 설정된 경우에만 토큰 경로를 본다.
+  const automated = verifyPruneToken(request);
+  let via: "session" | "automation";
+  let auditActor: string;
 
-  const principal = guard.principal;
-  if (principal.kind !== "admin") {
-    return jsonError(403, "forbidden_admin", "일별 통계 정리는 관리자만 실행할 수 있습니다.");
+  if (automated.ok) {
+    via = "automation";
+    auditActor = STATS_PRUNE_AUTOMATION_ACTOR;
+  } else {
+    // 토큰 경로가 켜져 있는데 틀린 토큰을 보냈다면 세션으로 내려가지 않고 바로 401.
+    if (automated.configured && automated.supplied) {
+      return jsonError(401, "invalid_prune_token", "자동 정리 토큰이 올바르지 않습니다.", {
+        authenticated: false,
+        locked: true,
+      });
+    }
+
+    const guard = await requirePrincipal(request);
+    if ("response" in guard) return guard.response;
+
+    const principal = guard.principal;
+    if (principal.kind !== "admin") {
+      return jsonError(403, "forbidden_admin", "일별 통계 정리는 관리자만 실행할 수 있습니다.");
+    }
+    via = "session";
+    auditActor = auditActorLabel(principal.ownerId);
   }
 
   // 본문은 선택 사항이다 — 없으면 기본값(30일, 미리보기 아님)으로 실행한다.
@@ -62,8 +90,9 @@ export async function POST(request: Request): Promise<Response> {
 
     appendAudit({
       event: "stats.prune",
-      actor: auditActorLabel(principal.ownerId),
+      actor: auditActor,
       note:
+        (via === "automation" ? "자동 토큰 · " : "") +
         `보관 ${retentionDays}일 · 만료 후보 ${result.candidates}건 · 삭제 ${result.deleted}건` +
         (result.failed > 0 ? ` · 실패 ${result.failed}건` : "") +
         (result.more ? " · 남은 후보 있음" : ""),
@@ -73,6 +102,8 @@ export async function POST(request: Request): Promise<Response> {
   const response = jsonOk({
     ok: true,
     dryRun: result.dryRun,
+    /** 이 실행을 인증한 경로 — 관리자 세션(`session`) 또는 자동 정리 토큰(`automation`). */
+    via,
     retention: {
       days: result.retentionDays,
       defaultDays: STATS_RETENTION_DEFAULT_DAYS,
